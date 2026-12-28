@@ -1,0 +1,1405 @@
+From: Konrad Dybcio, Val Packett & Multiple LKML Authors + Community Fixes <linux-usb@vger.kernel.org>
+Subject: [PATCH 4/9] phy/usb/typec: Hamoa QMP Combo USB4 tables, DWC3 tunnel, PS883x + delayed-mux & wakeup-IRQ fixes
+
+Upstream Attribution & Separation of Work:
+- `phy-qcom-qmp-combo` Hamoa USB4/TBT3 configuration tables & USB4 clamps, and
+  `dwc3` / `xhci` USB4 tunnel detection (v4): Konrad Dybcio (Qualcomm Technologies, Inc.).
+- `ps883x` Hamoa USB4 retimer routing & VDDIO/probe-cleanup fixes: Val Packett
+  (`valpackett/linux-qclaptops`), Ramon Jesus Miranda, Liviu Nicoara, and OldSchoolSolutions (`linux-usb`).
+- Original bugfixes from this repository layered on top (standalone in `upstream-05`, `upstream-06`):
+  1. Cache delayed Type-C mux transitions (`pending_qmpphy_mode`) in `phy-qcom-qmp-combo.c`
+     so USB 3.0 (`5000 Mbit/s`) devices on DP hubs do not drop to USB 2.0 (`upstream-05`).
+  2. Track `wakeup_irqs_enabled` across runtime/system suspend in `dwc3-qcom.c` (`upstream-06`).
+---
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -240,6 +240,7 @@
+ 	[QPHY_PCS_LFPS_RXTERM_IRQ_CLEAR] = QPHY_V6_PCS_USB3_LFPS_RXTERM_IRQ_CLEAR,
+ 
+ 	[QPHY_PCS_CLAMP_ENABLE]		= QPHY_V6_PCS_AON_CLAMP_ENABLE,
++	[QPHY_PCS_USB4_CLAMP_ENABLE]	= QPHY_V6_PCS_AON_USB4_CLAMP_ENABLE,
+ 
+ 	[QPHY_COM_RESETSM_CNTRL]	= QSERDES_V6_COM_RESETSM_CNTRL,
+ 	[QPHY_COM_C_READY_STATUS]	= QSERDES_V6_COM_C_READY_STATUS,
+@@ -1967,7 +1968,85 @@
+ 	QMP_PHY_INIT_CFG(QPHY_V5_PCS_USB3_RXEQTRAINING_DFE_TIME_S2, 0x07),
+ };
+ 
+-static const struct qmp_phy_init_tbl x1e80100_usb43dp_serdes_tbl[] = {
++static const struct qmp_phy_init_tbl x1e80100_usb4_serdes_tbl[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_EN_CENTER, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER1, 0x62),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER2, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE1_MODE0, 0xd9),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE2_MODE0, 0x03),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE1_MODE1, 0xb2),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE2_MODE1, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SYSCLK_BUF_ENABLE, 0x0a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE0, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE1, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE1, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x36),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE1, 0x36),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SYSCLK_EN_SEL, 0x1a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_EN, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_CFG, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE0, 0x1a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x41),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE1, 0x24),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE1, 0x43),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE0, 0x82),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MSB_MODE0, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE1, 0x86),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MSB_MODE1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START1_MODE0, 0x55),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START2_MODE0, 0x55),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START3_MODE0, 0x03),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START1_MODE1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START2_MODE1, 0xa7),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START3_MODE1, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE1_MODE0, 0xba),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE2_MODE0, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE1_MODE1, 0x3c),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE2_MODE1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_SEL_1, 0x11),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CORECLK_DIV_MODE1, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_CONFIG_1, 0x76),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CORE_CLK_EN, 0xb0),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO, 0x7f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO_MODE1, 0x7f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE1, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_IPTRIM, 0x17),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SVS_MODE_CLK_SEL, 0x0a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_MODE, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_VCO_DC_LEVEL_CTRL, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_ADDITIONAL_MISC_2, 0x0f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_INITVAL2, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAXVAL2, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_POST_DIV_MUX, 0x60),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BG_TIMER, 0x0a),
++};
++
++static const struct qmp_phy_init_tbl x1e80100_usb4_tb3_serdes_tbl[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER1, 0x15),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x54),
++};
++
++static const struct qmp_phy_init_tbl x1e80100_usb4_tx_tbl[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_LANE_MODE_1, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_LANE_MODE_2, 0x50),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_LANE_MODE_3, 0x40),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RES_CODE_LANE_OFFSET_TX, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RES_CODE_LANE_OFFSET_RX, 0x0a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH1_RATE210, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH1_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH2_RATE210, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH2_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH3_RATE210, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH3_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_TX_LDO_TIMER_CTRL, 0x03),
++};
++
++static const struct qmp_phy_init_tbl x1e80100_usb3dp_serdes_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_EN_CENTER, 0x01),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER1, 0x62),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER2, 0x02),
+@@ -2028,6 +2107,68 @@
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_RES_CODE_LANE_OFFSET_RX, 0x0a),
+ };
+ 
++static const struct qmp_phy_init_tbl x1e80100_usb4_rx_tbl[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_SIGDET_CNTRL, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_SIGDET_DEGLITCH_CNTRL, 0x0e),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_SIGDET_ENABLES, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE2_B0, 0xd3),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE2_B1, 0xee),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE2_B2, 0x58),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE2_B4, 0x24),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B0, 0xbf),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B1, 0x7f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B2, 0xa2),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B3, 0xdd),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B4, 0x6a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B5, 0xdb),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_MODE_RATE3_B6, 0xe3),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_LOW_RATE2, 0x30),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_HIGH_RATE2, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_LOW_RATE3, 0xff),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_HIGH_RATE3, 0x3f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_PI_CTRL1, 0xd0),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_PI_CTRL2, 0x48),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SB2_THRESH1_RATE3, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SB2_GAIN2_RATE2, 0x0a),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SB2_GAIN1_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SB2_GAIN2_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_IVCM_CAL_CODE_OVERRIDE, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_IVCM_CAL_CTRL2, 0x80),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_SUMMER_CAL_SPD_MODE, 0x2f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_CTLE_POST_CAL_OFFSET, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DCC_CMUX_POSTCAL_OFFSET, 0x1d),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_FO_GAIN_RATE2, 0x09),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_FO_GAIN_RATE3, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SO_GAIN_RATE2, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SO_GAIN_RATE3, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_PI_CONTROLS, 0x15),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_FASTLOCK_FO_GAIN_RATE3, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_FASTLOCK_SO_GAIN_RATE3, 0x08),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_UCDR_SO_SATURATION, 0x36),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_IVCM_POSTCAL_OFFSET, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_VGA_CAL_CNTRL1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_VGA_CAL_MAN_VAL, 0x08),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_DAC_ENABLE1, 0x88),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_DAC_ENABLE2, 0x08),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_2, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_3, 0x45),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP3_CTRL, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP4_CTRL, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP5_CTRL, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_GM_CAL, 0x0d),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1, 0x24),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_OFFSET_ADAPTOR_CNTRL3, 0x08),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_EOM_CTRL1, 0x10),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_EOM_CTRL2, 0x21),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP3_MANVAL_KTAP, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP4_MANVAL_KTAP, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_DFE_TAP5_MANVAL_KTAP, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_VTHRESH_CAL_MAN_VAL_RATE3, 0x78),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_Q_PI_INTRINSIC_BIAS_RATE32, 0x27),
++	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_BKUP_CTRL1, 0x14),
++};
++
+ static const struct qmp_phy_init_tbl x1e80100_usb43dp_rx_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_SIGDET_CNTRL, 0x04),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_SIGDET_DEGLITCH_CNTRL, 0x0e),
+@@ -2066,6 +2207,23 @@
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_N4_RX_RX_BKUP_CTRL1, 0x14),
+ };
+ 
++static const struct qmp_phy_init_tbl x1e80100_usb4_pcs_tbl[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_POWER_STATE_CONFIG3, 0x4f),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_LOCK_DETECT_CONFIG1, 0x03),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_LOCK_DETECT_CONFIG2, 0xc0),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_RX_SIGDET_LVL, 0x55),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_PCS_PCS_TX_RX_CONFIG1, 0x51),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_EQ_CONFIG1, 0x2e),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G3_EQ_CONFIG1, 0x4b),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G3_EQ_CONFIG5, 0x1e),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG1, 0x83),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG3, 0x2e),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG5, 0x10),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G3_FOM_EQ_CONFIG3, 0x25),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_G3_FOM_EQ_CONFIG5, 0x22),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_USB4_LPFS_TX_ECSTART, 0x0f),
++};
++
+ static const struct qmp_phy_init_tbl x1e80100_usb43dp_pcs_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QPHY_V6_N4_PCS_RCVR_DTCT_DLY_P1U2_L, 0xe7),
+ 	QMP_PHY_INIT_CFG(QPHY_V6_N4_PCS_RCVR_DTCT_DLY_P1U2_H, 0x03),
+@@ -2627,6 +2785,8 @@
+ 	struct mutex phy_mutex;
+ 	int init_count;
+ 	enum qmpphy_mode qmpphy_mode;
++	enum qmpphy_mode pending_qmpphy_mode;
++	bool has_pending_mode;
+ 
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
+@@ -2727,6 +2887,23 @@
+ 	.dp_dp_phy	= 0x2a00,
+ };
+ 
++static const struct qmp_combo_offsets qmp_combo_offsets_v6_n4 = {
++	.com		= 0x0000,
++	.usb3_pcs_aon	= 0x0100,
++	.txa		= 0x0400,
++	.rxa		= 0x0600,
++	.txb		= 0x0a00,
++	.rxb		= 0x0c00,
++	.usb3_serdes	= 0x1000,
++	.usb3_pcs_misc	= 0x1200,
++	.usb3_pcs	= 0x1400,
++	.usb3_pcs_usb	= 0x1700,
++	.dp_serdes	= 0x2000,
++	.dp_dp_phy	= 0x2200,
++	.usb4_serdes	= 0x3000,
++	.usb4_pcs	= 0x3400,
++};
++
+ static const struct qmp_combo_offsets qmp_combo_offsets_v8 = {
+ 	.com		= 0x0000,
+ 	.txa		= 0x1400,
+@@ -3002,11 +3179,11 @@
+ 	.regs			= qmp_v5_5nm_usb3phy_regs_layout,
+ };
+ 
+-static const struct qmp_phy_cfg x1e80100_usb3dpphy_cfg = {
+-	.offsets		= &qmp_combo_offsets_v5,
++static const struct qmp_phy_cfg x1e80100_usb43dpphy_cfg = {
++	.offsets		= &qmp_combo_offsets_v6_n4,
+ 
+-	.serdes_tbl		= x1e80100_usb43dp_serdes_tbl,
+-	.serdes_tbl_num		= ARRAY_SIZE(x1e80100_usb43dp_serdes_tbl),
++	.serdes_tbl		= x1e80100_usb3dp_serdes_tbl,
++	.serdes_tbl_num		= ARRAY_SIZE(x1e80100_usb3dp_serdes_tbl),
+ 	.tx_tbl			= x1e80100_usb43dp_tx_tbl,
+ 	.tx_tbl_num		= ARRAY_SIZE(x1e80100_usb43dp_tx_tbl),
+ 	.rx_tbl			= x1e80100_usb43dp_rx_tbl,
+@@ -3021,6 +3198,19 @@
+ 	.dp_tx_tbl		= qmp_v6_n4_dp_tx_tbl,
+ 	.dp_tx_tbl_num		= ARRAY_SIZE(qmp_v6_n4_dp_tx_tbl),
+ 
++	.usb4_serdes_tbl	= x1e80100_usb4_serdes_tbl,
++	.usb4_serdes_tbl_num	= ARRAY_SIZE(x1e80100_usb4_serdes_tbl),
++	.usb4_serdes_tb3_ovrd_tbl = x1e80100_usb4_tb3_serdes_tbl,
++	.usb4_serdes_tb3_ovrd_num = ARRAY_SIZE(x1e80100_usb4_tb3_serdes_tbl),
++
++	.usb4_tx_tbl		= x1e80100_usb4_tx_tbl,
++	.usb4_tx_tbl_num	= ARRAY_SIZE(x1e80100_usb4_tx_tbl),
++	.usb4_rx_tbl		= x1e80100_usb4_rx_tbl,
++	.usb4_rx_tbl_num	= ARRAY_SIZE(x1e80100_usb4_rx_tbl),
++
++	.usb4_pcs_tbl		= x1e80100_usb4_pcs_tbl,
++	.usb4_pcs_tbl_num	= ARRAY_SIZE(x1e80100_usb4_pcs_tbl),
++
+ 	.serdes_tbl_rbr		= qmp_v6_n4_dp_serdes_tbl_rbr,
+ 	.serdes_tbl_rbr_num	= ARRAY_SIZE(qmp_v6_n4_dp_serdes_tbl_rbr),
+ 	.serdes_tbl_hbr		= qmp_v6_n4_dp_serdes_tbl_hbr,
+@@ -4268,6 +4458,8 @@
+ 	return ret;
+ }
+ 
++static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
++
+ static int qmp_combo_dp_exit(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+@@ -4278,6 +4470,18 @@
+ 
+ 	qmp->dp_init_count--;
+ 
++	if (qmp->has_pending_mode && !qmp->dp_powered_on && !qmp->dp_init_count) {
++		enum qmpphy_mode target = qmp->pending_qmpphy_mode;
++
++		qmp->has_pending_mode = false;
++		if (target != qmp->qmpphy_mode) {
++			if (!qmp->init_count)
++				qmp->qmpphy_mode = target;
++			else
++				qmp_combo_reconfigure_phy(qmp, target);
++		}
++	}
++
+ 	mutex_unlock(&qmp->phy_mutex);
+ 
+ 	return 0;
+@@ -4610,6 +4814,28 @@
+ 	return 0;
+ }
+ 
++static int qmp_combo_usb4_power_on(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	qphy_setbits(qmp->pcs_aon, qmp->cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
++
++	return 0;
++}
++
++static int qmp_combo_usb4_power_off(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	qphy_clrbits(qmp->pcs_aon, qmp->cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
++
++	return 0;
++}
++
+ static int qmp_combo_usb4_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+@@ -4635,6 +4861,8 @@
+ static const struct phy_ops qmp_combo_usb4_phy_ops = {
+ 	.init		= qmp_combo_usb4_init,
+ 	.exit		= qmp_combo_usb4_exit,
++	.power_on	= qmp_combo_usb4_power_on,
++	.power_off	= qmp_combo_usb4_power_off,
+ 	.set_mode	= qmp_combo_usb4_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+@@ -5158,6 +5386,8 @@
+ 		new_mode = QMPPHY_MODE_USB3_ONLY;
+ 	}
+ 
++	qmp->has_pending_mode = false;
++
+ 	if (new_mode == qmp->qmpphy_mode) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+ 		return 0;
+@@ -5165,12 +5395,16 @@
+ 
+ 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
++		qmp->pending_qmpphy_mode = new_mode;
++		qmp->has_pending_mode = true;
+ 		return 0;
+ 	}
+ 
+ 	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+-	if (!qmp->init_count)
++	if (!qmp->init_count) {
++		qmp->qmpphy_mode = new_mode;
+ 		return 0;
++	}
+ 
+ 	return qmp_combo_reconfigure_phy(qmp, new_mode);
+ }
+@@ -5738,7 +5972,7 @@
+ 	},
+ 	{
+ 		.compatible = "qcom,x1e80100-qmp-usb3-dp-phy",
+-		.data = &x1e80100_usb3dpphy_cfg,
++		.data = &x1e80100_usb43dpphy_cfg,
+ 	},
+ 	{ }
+ };
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcs-aon-v6.h b/drivers/phy/qualcomm/phy-qcom-qmp-pcs-aon-v6.h
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcs-aon-v6.h
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcs-aon-v6.h
+@@ -8,5 +8,7 @@
+ 
+ /* Only for QMP V6 PHY - PCS_AON registers */
+ #define QPHY_V6_PCS_AON_CLAMP_ENABLE			0x00
++/* Valid only for USB43DP variants */
++#define QPHY_V6_PCS_AON_USB4_CLAMP_ENABLE		0x04
+ 
+ #endif
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcs-usb-v6.h b/drivers/phy/qualcomm/phy-qcom-qmp-pcs-usb-v6.h
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcs-usb-v6.h
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcs-usb-v6.h
+@@ -14,4 +14,19 @@
+ #define QPHY_V6_PCS_USB3_RCVR_DTCT_DLY_U3_L		0x40
+ #define QPHY_V6_PCS_USB3_RCVR_DTCT_DLY_U3_H		0x44
+ 
++#define QPHY_V6_PCS_USB4_POWER_STATE_CONFIG3		0x98
++#define QPHY_V6_PCS_USB4_LOCK_DETECT_CONFIG1		0xd0
++#define QPHY_V6_PCS_USB4_LOCK_DETECT_CONFIG2		0xd4
++#define QPHY_V6_PCS_USB4_RX_SIGDET_LVL			0x17c
++#define QPHY_V6_PCS_USB4_PCS_PCS_TX_RX_CONFIG1		0x1a8
++#define QPHY_V6_PCS_USB4_EQ_CONFIG1			0x1b8
++#define QPHY_V6_PCS_USB4_G3_EQ_CONFIG1			0x1d8
++#define QPHY_V6_PCS_USB4_G3_EQ_CONFIG5			0x1e8
++#define QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG1		0x1f4
++#define QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG3		0x1fc
++#define QPHY_V6_PCS_USB4_G2_FOM_EQ_CONFIG5		0x204
++#define QPHY_V6_PCS_USB4_G3_FOM_EQ_CONFIG3		0x210
++#define QPHY_V6_PCS_USB4_G3_FOM_EQ_CONFIG5		0x218
++#define QPHY_V6_PCS_USB4_LPFS_TX_ECSTART		0x220
++
+ #endif
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-qserdes-txrx-v6_n4.h b/drivers/phy/qualcomm/phy-qcom-qmp-qserdes-txrx-v6_n4.h
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-qserdes-txrx-v6_n4.h
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-qserdes-txrx-v6_n4.h
+@@ -23,27 +23,63 @@
+ #define QSERDES_V6_N4_TX_TRAN_DRVR_EMP_EN		0xac
+ #define QSERDES_V6_N4_TX_TX_BAND			0xd8
+ #define QSERDES_V6_N4_TX_INTERFACE_SELECT		0xe4
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH1_RATE210	0xe8
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH1_RATE3	0xec
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH2_RATE210	0xf0
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH2_RATE3	0xf4
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH3_RATE210	0xf8
++#define QSERDES_V6_N4_TX_RX_MARG_COARSE_THRESH3_RATE3	0xfc
+ #define QSERDES_V6_N4_TX_VMODE_CTRL1			0xb0
++#define QSERDES_V6_TX_LDO_TIMER_CTRL			0x120
+ 
+ #define QSERDES_V6_N4_RX_UCDR_FO_GAIN_RATE2		0x8
++#define QSERDES_V6_N4_RX_UCDR_FO_GAIN_RATE3		0xc
++#define QSERDES_V6_N4_RX_UCDR_SO_GAIN_RATE3		0x1c
+ #define QSERDES_V6_N4_RX_UCDR_SO_GAIN_RATE2		0x18
+ #define QSERDES_V6_N4_RX_UCDR_PI_CONTROLS		0x20
++#define QSERDES_V6_N4_RX_EOM_CTRL1			0x44
++#define QSERDES_V6_N4_RX_EOM_CTRL2			0x48
+ #define QSERDES_V6_N4_RX_IVCM_CAL_CODE_OVERRIDE		0x94
+ #define QSERDES_V6_N4_RX_RX_IVCM_CAL_CTRL2		0x9c
+ #define QSERDES_V6_N4_RX_RX_IVCM_POSTCAL_OFFSET		0xa0
++#define QSERDES_V6_N4_RX_DFE_1				0xac
++#define QSERDES_V6_N4_RX_DFE_2				0xb0
+ #define QSERDES_V6_N4_RX_DFE_3				0xb4
++#define QSERDES_V6_N4_RX_DFE_TAP3_CTRL			0xbc
++#define QSERDES_V6_N4_RX_DFE_TAP3_MANVAL_KTAP		0xc0
++#define QSERDES_V6_N4_RX_DFE_TAP4_CTRL			0xc4
++#define QSERDES_V6_N4_RX_DFE_TAP4_MANVAL_KTAP		0xc8
++#define QSERDES_V6_N4_RX_DFE_TAP5_CTRL			0xcc
++#define QSERDES_V6_N4_RX_DFE_TAP5_MANVAL_KTAP		0xd0
+ #define QSERDES_V6_N4_RX_VGA_CAL_CNTRL1			0xe0
+ #define QSERDES_V6_N4_RX_VGA_CAL_MAN_VAL		0xe8
++#define QSERDES_V6_N4_RX_VTHRESH_CAL_MAN_VAL_RATE3	0x108
+ #define QSERDES_V6_N4_RX_GM_CAL				0x10c
++#define QSERDES_V6_N4_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1	0x13c
++#define QSERDES_V6_N4_RX_RX_OFFSET_ADAPTOR_CNTRL3	0x144
+ #define QSERDES_V6_N4_RX_SIGDET_ENABLES			0x148
+ #define QSERDES_V6_N4_RX_SIGDET_CNTRL			0x14c
+ #define QSERDES_V6_N4_RX_SIGDET_DEGLITCH_CNTRL		0x154
+ #define QSERDES_V6_N4_RX_DFE_CTLE_POST_CAL_OFFSET	0x194
++#define QSERDES_V6_N4_RX_DCC_CMUX_POSTCAL_OFFSET	0x1a8
+ #define QSERDES_V6_N4_RX_Q_PI_INTRINSIC_BIAS_RATE32	0x1dc
++#define QSERDES_V6_N4_RX_UCDR_FASTLOCK_FO_GAIN_RATE3	0x200
++#define QSERDES_V6_N4_RX_UCDR_FASTLOCK_SO_GAIN_RATE3	0x210
++#define QSERDES_V6_N4_RX_UCDR_SO_SATURATION		0x214
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_LOW_RATE1	0x224
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_HIGH_RATE1	0x228
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_LOW_RATE2	0x22c
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_HIGH_RATE2	0x230
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_LOW_RATE3	0x234
++#define QSERDES_V6_N4_TX_UCDR_FASTLOCK_COUNTER_HIGH_RATE3	0x238
+ #define QSERDES_V6_N4_RX_UCDR_PI_CTRL1			0x23c
+ #define QSERDES_V6_N4_RX_UCDR_PI_CTRL2			0x240
++#define QSERDES_V6_N4_RX_UCDR_SB2_THRESH1_RATE3		0x250
++#define QSERDES_V6_N4_RX_UCDR_SB2_GAIN1_RATE3		0x270
+ #define QSERDES_V6_N4_RX_UCDR_SB2_GAIN2_RATE2		0x27c
++#define QSERDES_V6_N4_RX_UCDR_SB2_GAIN2_RATE3		0x280
+ #define QSERDES_V6_N4_RX_DFE_DAC_ENABLE1		0x298
++#define QSERDES_V6_N4_RX_DFE_DAC_ENABLE2		0x29c
+ #define QSERDES_V6_N4_RX_MODE_RATE_0_1_B0		0x2b8
+ #define QSERDES_V6_N4_RX_MODE_RATE_0_1_B1		0x2bc
+ #define QSERDES_V6_N4_RX_MODE_RATE_0_1_B2		0x2c0
+@@ -58,6 +94,15 @@
+ #define QSERDES_V6_N4_RX_MODE_RATE2_B4			0x2e4
+ #define QSERDES_V6_N4_RX_MODE_RATE2_B5			0x2e8
+ #define QSERDES_V6_N4_RX_MODE_RATE2_B6			0x2ec
++
++#define QSERDES_V6_N4_RX_MODE_RATE3_B0			0x2f0
++#define QSERDES_V6_N4_RX_MODE_RATE3_B1			0x2f4
++#define QSERDES_V6_N4_RX_MODE_RATE3_B2			0x2f8
++#define QSERDES_V6_N4_RX_MODE_RATE3_B3			0x2fc
++#define QSERDES_V6_N4_RX_MODE_RATE3_B4			0x300
++#define QSERDES_V6_N4_RX_MODE_RATE3_B5			0x304
++#define QSERDES_V6_N4_RX_MODE_RATE3_B6			0x308
++
+ #define QSERDES_V6_N4_RX_RX_SUMMER_CAL_SPD_MODE		0x30c
+ #define QSERDES_V6_N4_RX_RX_BKUP_CTRL1			0x310
+ 
+diff --git a/drivers/usb/core/hub.c b/drivers/usb/core/hub.c
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -11,6 +11,9 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
+ #include <linux/errno.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+@@ -1081,6 +1084,30 @@
+ 	HUB_POST_RESET, HUB_RESUME, HUB_RESET_RESUME,
+ };
+ 
++/*
++ * The direct Genesys USB2 hub can expose its RTL8153 before the SS
++ * path is ready during Type-C negotiation. Defer the initial downstream
++ * scan on that hub only. Use the existing delayed work, never sleep
++ * under a port lock or delay reset/resume. Do not cycle port power.
++ */
++static bool nm14_baseus_wait = true;
++module_param(nm14_baseus_wait, bool, 0444);
++MODULE_PARM_DESC(nm14_baseus_wait, "Defer Medion external 0663 Genesys USB2 hub scan");
++
++static bool nm14_defer_usb2(struct usb_device *hdev)
++{
++	struct device *host = hdev->bus->controller;
++
++	return nm14_baseus_wait && hdev->level == 1 && hdev->portnum == 1 &&
++	       hdev->speed == USB_SPEED_HIGH &&
++	       le16_to_cpu(hdev->descriptor.idVendor) == 0x05e3 &&
++	       le16_to_cpu(hdev->descriptor.idProduct) == 0x0610 &&
++	       le16_to_cpu(hdev->descriptor.bcdDevice) == 0x0663 &&
++	       host && host->parent &&
++	       !strcmp(dev_name(host->parent), "a600000.usb") &&
++	       of_machine_is_compatible("medion,sprchrgd14s1");
++}
++
+ static void hub_init_func2(struct work_struct *ws);
+ static void hub_init_func3(struct work_struct *ws);
+ 
+@@ -1143,6 +1170,11 @@
+ 		 */
+ 		if (type == HUB_INIT) {
+ 			delay = hub_power_on_good_delay(hub);
++			if (nm14_defer_usb2(hdev)) {
++				delay += 2600;
++				dev_info(&hdev->dev,
++					 "NM14 USB-C: deferring USB2 hub scan by 2600 ms\n");
++			}
+ 
+ 			hub_power_on(hub, false);
+ 			INIT_DELAYED_WORK(&hub->init_work, hub_init_func2);
+@@ -1872,11 +1904,28 @@
+         return true;
+ }
+ 
++/* NM14QX4 has one external Type-C host. Its internal hubs use other hosts. */
++static bool nm14_hub_awake = true;
++module_param(nm14_hub_awake, bool, 0444);
++MODULE_PARM_DESC(nm14_hub_awake, "Keep Medion USB-C hubs awake during runtime");
++
++static bool nm14_external_hub(struct usb_device *hdev)
++{
++	struct device *host = hdev->bus->controller;
++
++	if (!nm14_hub_awake || !hdev->parent || !host || !host->parent)
++		return false;
++
++	return of_machine_is_compatible("medion,sprchrgd14s1") &&
++	       !strcmp(dev_name(host->parent), "a600000.usb");
++}
++
+ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
+ {
+ 	struct usb_host_interface *desc;
+ 	struct usb_device *hdev;
+ 	struct usb_hub *hub;
++	bool nm14_awake;
+ 
+ 	desc = intf->cur_altsetting;
+ 	hdev = interface_to_usbdev(intf);
+@@ -1995,7 +2044,12 @@
+ 	if (id->driver_info & HUB_QUIRK_CHECK_PORT_AUTOSUSPEND)
+ 		hub->quirk_check_port_auto_suspend = 1;
+ 
+-	if (id->driver_info & HUB_QUIRK_DISABLE_AUTOSUSPEND) {
++	/* Use the existing balanced runtime-PM reference, including its unwind. */
++	nm14_awake = nm14_external_hub(hdev);
++	if ((id->driver_info & HUB_QUIRK_DISABLE_AUTOSUSPEND) ||
++	    nm14_awake) {
++		if (nm14_awake)
++			dev_info(&intf->dev, "NM14 USB-C hub runtime suspend inhibited\n");
+ 		hub->quirk_disable_autosuspend = 1;
+ 		usb_autopm_get_interface_no_resume(intf);
+ 	}
+@@ -2633,6 +2687,51 @@
+ 
+ }
+ 
++/* Single SuperSpeed root port on NM14 SS0. Match the ACPI PM ordering. */
++static bool nm14_tunnel(struct usb_device *udev)
++{
++	struct device *host = udev->bus->controller;
++
++	return udev->tunnel_mode == USB_LINK_TUNNELED &&
++	       udev->parent && !udev->parent->parent && udev->portnum == 1 &&
++	       udev->speed >= USB_SPEED_SUPER && host && host->parent &&
++	       of_machine_is_compatible("medion,sprchrgd14s1") &&
++	       of_device_is_compatible(host->parent->of_node, "qcom,x1e80100-dwc3") &&
++	       !strcmp(dev_name(host->parent), "a600000.usb");
++}
++
++static void nm14_tunnel_pm(struct usb_device *udev)
++{
++	struct platform_device *router;
++	struct device_node *np;
++
++	if (udev->usb4_link || !nm14_tunnel(udev))
++		return;
++
++	np = of_parse_phandle(udev->bus->controller->parent->of_node,
++			       "usb4-host-interface", 0);
++	if (!of_device_is_compatible(np, "qcom,x1e80100-usb4-hr") ||
++	    !of_device_is_available(np)) {
++		of_node_put(np);
++		return;
++	}
++	router = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!router) {
++		dev_warn(&udev->dev, "NM14 tunneled USB3 without host router\n");
++		return;
++	}
++	/* usb_disconnect() releases the same link as for the ACPI path. */
++	udev->usb4_link = device_link_add(&udev->dev, &router->dev,
++					 DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
++					 DL_FLAG_RPM_ACTIVE);
++	if (!udev->usb4_link)
++		dev_warn(&udev->dev, "NM14 USB4 PM link failed\n");
++	else
++		dev_info(&udev->dev, "NM14 USB4 PM link to %s\n", dev_name(&router->dev));
++	put_device(&router->dev);
++}
++
+ /**
+  * usb_new_device - perform initial device setup (usbcore-internal)
+  * @udev: newly addressed device (in ADDRESS state)
+@@ -2738,6 +2837,7 @@
+ 			pm_runtime_get_sync(&port_dev->dev);
+ 
+ 		typec_attach(port_dev->connector, &udev->dev);
++		nm14_tunnel_pm(udev);
+ 	}
+ 
+ 	(void) usb_create_ep_devs(&udev->dev, &udev->ep0, udev);
+@@ -4548,6 +4648,10 @@
+ 
+ 	port_dev = hub->ports[udev->portnum - 1];
+ 
++	/* X1E tunneled uplink may stall in U2. Cover both initiators. */
++	if (nm14_tunnel(udev))
++		return;
++
+ 	if (port_dev->usb3_lpm_u1_permit)
+ 		if (usb_enable_link_state(hcd, udev, USB3_LPM_U1))
+ 			return;
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -180,6 +180,11 @@
+ #define DWC3_OEVTEN		0xcc0C
+ #define DWC3_OSTS		0xcc10
+ 
++/* CIO regs */
++#define DWC3_CIO_BASE(n)	(0xcd20 + ((n) * 0x30))
++#define DWC3_CIOCTRL(n)		(DWC3_CIO_BASE(n) + 0x00)
++#define DWC3_CIOCTRL_CIO_EN	BIT(0)
++
+ #define DWC3_LLUCTL(n)		(0xd024 + ((n) * 0x80))
+ 
+ /* Bit fields */
+@@ -1331,6 +1336,7 @@
+ #define DWC31_REVISION_170A	0x3137302a
+ #define DWC31_REVISION_180A	0x3138302a
+ #define DWC31_REVISION_190A	0x3139302a
++#define DWC31_REVISION_191A	0x3139312a
+ #define DWC31_REVISION_200A	0x3230302a
+ 
+ #define DWC32_REVISION_ANY	0x0
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -81,6 +81,7 @@
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	bool			wakeup_irqs_enabled;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+@@ -340,8 +341,21 @@
+ 	u32 val;
+ 	int i, ret;
+ 
+-	if (qcom->is_suspended)
++	if (qcom->is_suspended) {
++		if (dwc3_qcom_is_host(qcom)) {
++			if (!wakeup && qcom->wakeup_irqs_enabled) {
++				dwc3_qcom_disable_interrupts(qcom);
++				qcom->wakeup_irqs_enabled = false;
++			} else if (wakeup && !qcom->wakeup_irqs_enabled) {
++				for (i = 0; i < qcom->num_ports; i++)
++					qcom->ports[i].usb2_speed =
++						dwc3_qcom_read_usb2_speed(qcom, i);
++				dwc3_qcom_enable_interrupts(qcom);
++				qcom->wakeup_irqs_enabled = true;
++			}
++		}
+ 		return 0;
++	}
+ 
+ 	for (i = 0; i < qcom->num_ports; i++) {
+ 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+@@ -362,6 +376,7 @@
+ 		for (i = 0; i < qcom->num_ports; i++)
+ 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
+ 		dwc3_qcom_enable_interrupts(qcom);
++		qcom->wakeup_irqs_enabled = true;
+ 	}
+ 
+ 	qcom->is_suspended = true;
+@@ -377,8 +392,10 @@
+ 	if (!qcom->is_suspended)
+ 		return 0;
+ 
+-	if (dwc3_qcom_is_host(qcom) && wakeup)
++	if (qcom->wakeup_irqs_enabled) {
+ 		dwc3_qcom_disable_interrupts(qcom);
++		qcom->wakeup_irqs_enabled = false;
++	}
+ 
+ 	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
+ 	if (ret < 0)
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -19,6 +19,7 @@
+ #include "../host/xhci-caps.h"
+ #include "../host/xhci-plat.h"
+ #include "core.h"
++#include "io.h"
+ 
+ #define XHCI_HCSPARAMS1		0x4
+ #define XHCI_PORTSC_BASE	0x400
+@@ -75,11 +76,64 @@
+ 	pdev = to_platform_device(hcd->self.controller);
+ 	dwc = dev_get_drvdata(pdev->dev.parent);
+ 
++	if (!strcmp(dev_name(dwc->dev), "a600000.usb"))
++		dev_info(dwc->dev,
++			      "NM14 DWC3 ip=%#x revision=%#x usb3_ports=%u usb4_host_property=%d\n",
++			      dwc->ip, dwc->revision, dwc->num_usb3_ports,
++			      device_property_present(dwc->dev, "usb4-host-interface"));
++
+ 	dwc3_enable_susphy(dwc, true);
+ }
+ 
++static enum usb_link_tunnel_mode dwc3_link_tunnel_mode(struct dwc3 *dwc, unsigned int port)
++{
++	u32 cio;
++
++	if (port >= dwc->num_usb3_ports)
++		return USB_LINK_UNKNOWN;
++
++	/* Prior versions had no CIO support */
++	if (!DWC3_VER_IS_WITHIN(DWC31, 191A, ANY))
++		return USB_LINK_UNKNOWN;
++
++	/* Not all DWC3 instances have CIO HW, trust the platform firmware */
++	if (!device_property_present(dwc->dev, "usb4-host-interface"))
++		return USB_LINK_UNKNOWN;
++
++	cio = dwc3_readl(dwc, DWC3_CIOCTRL(port));
++	if (cio == U32_MAX)
++		return USB_LINK_UNKNOWN;
++	if (cio & DWC3_CIOCTRL_CIO_EN)
++		return USB_LINK_TUNNELED;
++
++	return USB_LINK_NATIVE;
++}
++
++static int dwc3_xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
++{
++	struct platform_device *pdev;
++	struct dwc3 *dwc;
++
++	pdev = to_platform_device(hcd->self.controller);
++	dwc = dev_get_drvdata(pdev->dev.parent);
++
++	if (!udev->portnum)
++		return 0;
++
++	udev->tunnel_mode = dwc3_link_tunnel_mode(dwc, udev->portnum - 1);
++	if (!strcmp(dev_name(dwc->dev), "a600000.usb"))
++		dev_info_ratelimited(dwc->dev, "NM14 SS port=%u link=%s\n",
++				     udev->portnum,
++				     udev->tunnel_mode == USB_LINK_NATIVE ? "native" :
++				     udev->tunnel_mode == USB_LINK_TUNNELED ? "tunneled" :
++				     "unknown");
++
++	return 0;
++}
++
+ static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
+ 	.plat_start = dwc3_xhci_plat_start,
++	.update_device = dwc3_xhci_update_device,
+ };
+ 
+ static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,
+diff --git a/drivers/usb/host/xhci-debugfs.c b/drivers/usb/host/xhci-debugfs.c
+--- a/drivers/usb/host/xhci-debugfs.c
++++ b/drivers/usb/host/xhci-debugfs.c
+@@ -82,6 +82,10 @@
+ 	dump_register(EXTCAP_DBC_DEVINFO2),
+ };
+ 
++static const struct debugfs_reg32 xhci_extcap_usb3_tunneling[] = {
++	dump_register(EXTCAP_USB3_TUNNELING),
++};
++
+ static struct dentry *xhci_debugfs_root;
+ 
+ static struct xhci_regset *xhci_debugfs_alloc_regset(struct xhci_hcd *xhci)
+@@ -816,6 +820,11 @@
+ 				   ARRAY_SIZE(xhci_extcap_dbc),
+ 				   "reg-ext-dbc");
+ 
++	xhci_debugfs_extcap_regset(xhci, XHCI_EXT_CAPS_USB3_TUNNELING,
++				   xhci_extcap_usb3_tunneling,
++				   ARRAY_SIZE(xhci_extcap_usb3_tunneling),
++				   "reg-usb3-tunneling");
++
+ 	xhci_debugfs_create_ring_dir(xhci, &xhci->cmd_ring,
+ 				     "command-ring",
+ 				     xhci->debugfs_root);
+diff --git a/drivers/usb/host/xhci-debugfs.h b/drivers/usb/host/xhci-debugfs.h
+--- a/drivers/usb/host/xhci-debugfs.h
++++ b/drivers/usb/host/xhci-debugfs.h
+@@ -70,6 +70,8 @@
+ #define REG_EXTCAP_DBC_DEVINFO1				0x38
+ #define REG_EXTCAP_DBC_DEVINFO2				0x3c
+ 
++#define REG_EXTCAP_USB3_TUNNELING			0x00
++
+ #define dump_register(nm)				\
+ {							\
+ 	.name	= __stringify(nm),			\
+diff --git a/drivers/usb/host/xhci-ext-caps.h b/drivers/usb/host/xhci-ext-caps.h
+--- a/drivers/usb/host/xhci-ext-caps.h
++++ b/drivers/usb/host/xhci-ext-caps.h
+@@ -40,6 +40,7 @@
+ #define XHCI_EXT_CAPS_ROUTE	5
+ /* IDs 6-9 reserved */
+ #define XHCI_EXT_CAPS_DEBUG	10
++#define XHCI_EXT_CAPS_USB3_TUNNELING	18
+ /* Vendor caps */
+ #define XHCI_EXT_CAPS_VENDOR_INTEL	192
+ #define XHCI_EXT_CAPS_INTEL_SPR_SHADOW	206
+@@ -65,6 +66,9 @@
+ #define XHCI_HLC               (1 << 19)
+ #define XHCI_BLC               (1 << 20)
+ 
++/* USB3 tunneling support capability - section 7.11 */
++#define XHCI_USB3_TUNNELING_SUPPORTED	BIT(16)
++
+ /* Intel SPR shadow capability */
+ #define XHCI_INTEL_SPR_ESS_PORT_OFFSET  0x8ac4	/* SuperSpeed port control */
+ #define XHCI_INTEL_SPR_TUNEN	BIT(4)		/* Tunnel mode enabled */
+diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -12,7 +12,6 @@
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+ #include <linux/bitfield.h>
+-#include <linux/pci.h>
+ 
+ #include "xhci.h"
+ #include "xhci-trace.h"
+@@ -755,49 +754,6 @@
+ 	return xhci_reset(xhci, XHCI_RESET_SHORT_USEC);
+ }
+ 
+-/**
+- * xhci_port_is_tunneled() - Check if USB3 connection is tunneled over USB4
+- * @xhci: xhci host controller
+- * @port: USB3 port to be checked.
+- *
+- * Some hosts can detect if a USB3 connection is native USB3 or tunneled over
+- * USB4. Intel hosts expose this via vendor specific extended capability 206
+- * eSS PORT registers TUNEN (tunnel enabled) bit.
+- *
+- * A USB3 device must be connected to the port to detect the tunnel.
+- *
+- * Return: link tunnel mode enum, USB_LINK_UNKNOWN if host is incapable of
+- * detecting USB3 over USB4 tunnels. USB_LINK_NATIVE or USB_LINK_TUNNELED
+- * otherwise.
+- */
+-enum usb_link_tunnel_mode xhci_port_is_tunneled(struct xhci_hcd *xhci,
+-						struct xhci_port *port)
+-{
+-	struct usb_hcd *hcd;
+-	void __iomem *base;
+-	u32 offset;
+-
+-	/* Don't try and probe this capability for non-Intel hosts */
+-	hcd = xhci_to_hcd(xhci);
+-	if (!dev_is_pci(hcd->self.controller) ||
+-	    to_pci_dev(hcd->self.controller)->vendor != PCI_VENDOR_ID_INTEL)
+-		return USB_LINK_UNKNOWN;
+-
+-	base = &xhci->cap_regs->hc_capbase;
+-	offset = xhci_find_next_ext_cap(base, 0, XHCI_EXT_CAPS_INTEL_SPR_SHADOW);
+-
+-	if (offset && offset <= XHCI_INTEL_SPR_ESS_PORT_OFFSET) {
+-		offset = XHCI_INTEL_SPR_ESS_PORT_OFFSET + port->hcd_portnum * 0x20;
+-
+-		if (readl(base + offset) & XHCI_INTEL_SPR_TUNEN)
+-			return USB_LINK_TUNNELED;
+-		else
+-			return USB_LINK_NATIVE;
+-	}
+-
+-	return USB_LINK_UNKNOWN;
+-}
+-
+ void xhci_set_link_state(struct xhci_hcd *xhci, struct xhci_port *port,
+ 			 u32 link_state)
+ {
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -106,11 +106,13 @@
+ static int xhci_pci_run(struct usb_hcd *hcd);
+ static int xhci_pci_update_hub_device(struct usb_hcd *hcd, struct usb_device *hdev,
+ 				      struct usb_tt *tt, gfp_t mem_flags);
++static int xhci_pci_update_device(struct usb_hcd *hcd, struct usb_device *udev);
+ 
+ static const struct xhci_driver_overrides xhci_pci_overrides __initconst = {
+ 	.reset = xhci_pci_setup,
+ 	.start = xhci_pci_run,
+ 	.update_hub_device = xhci_pci_update_hub_device,
++	.update_device = xhci_pci_update_device,
+ };
+ 
+ /*
+@@ -610,6 +612,42 @@
+ 	return xhci_update_hub_device(hcd, hdev, tt, mem_flags);
+ }
+ 
++static void xhci_intel_port_is_tunneled(struct usb_hcd *hcd,
++					struct usb_device *udev)
++{
++	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
++	struct xhci_port *port;
++	void __iomem *base;
++	u32 offset;
++
++	if (xhci->portsc_tunnel_reporting || !udev->parent || udev->parent->parent)
++		return;
++
++	port = xhci->usb3_rhub.ports[udev->portnum - 1];
++
++	base = &xhci->cap_regs->hc_capbase;
++	offset = xhci_find_next_ext_cap(base, 0, XHCI_EXT_CAPS_INTEL_SPR_SHADOW);
++
++	if (offset && offset <= XHCI_INTEL_SPR_ESS_PORT_OFFSET) {
++		offset = XHCI_INTEL_SPR_ESS_PORT_OFFSET + port->hcd_portnum * 0x20;
++
++		if (readl(base + offset) & XHCI_INTEL_SPR_TUNEN)
++			udev->tunnel_mode = USB_LINK_TUNNELED;
++		else
++			udev->tunnel_mode = USB_LINK_NATIVE;
++	}
++}
++
++static int xhci_pci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
++{
++	struct pci_dev *pdev = to_pci_dev(hcd->self.controller);
++
++	if (pdev->vendor == PCI_VENDOR_ID_INTEL && hcd->speed >= HCD_USB3)
++		xhci_intel_port_is_tunneled(hcd, udev);
++
++	return xhci_update_device(hcd, udev);
++}
++
+ /*
+  * We need to register our own PCI probe function (instead of the USB core's
+  * function) in order to create a second roothub under xHCI.
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -30,13 +30,31 @@
+ 
+ static int xhci_plat_setup(struct usb_hcd *hcd);
+ static int xhci_plat_start(struct usb_hcd *hcd);
++static int xhci_plat_update_device(struct usb_hcd *hcd, struct usb_device *udev);
+ 
+ static const struct xhci_driver_overrides xhci_plat_overrides __initconst = {
+ 	.extra_priv_size = sizeof(struct xhci_plat_priv),
+ 	.reset = xhci_plat_setup,
+ 	.start = xhci_plat_start,
++	.update_device = xhci_plat_update_device,
+ };
+ 
++static int xhci_plat_update_device(struct usb_hcd *hcd, struct usb_device *udev)
++{
++	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	int ret;
++
++	if (!xhci->portsc_tunnel_reporting && priv->update_device &&
++	    hcd->speed >= HCD_USB3 && udev->parent && !udev->parent->parent) {
++		ret = priv->update_device(hcd, udev);
++		if (ret)
++			return ret;
++	}
++
++	return xhci_update_device(hcd, udev);
++}
++
+ static void xhci_priv_plat_start(struct usb_hcd *hcd)
+ {
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+diff --git a/drivers/usb/host/xhci-plat.h b/drivers/usb/host/xhci-plat.h
+--- a/drivers/usb/host/xhci-plat.h
++++ b/drivers/usb/host/xhci-plat.h
+@@ -10,6 +10,7 @@
+ 
+ struct device;
+ struct platform_device;
++struct usb_device;
+ struct usb_hcd;
+ 
+ struct xhci_plat_priv {
+@@ -22,6 +23,7 @@
+ 	int (*suspend_quirk)(struct usb_hcd *);
+ 	int (*resume_quirk)(struct usb_hcd *);
+ 	int (*post_resume_quirk)(struct usb_hcd *);
++	int (*update_device)(struct usb_hcd *hcd, struct usb_device *udev);
+ };
+ 
+ #define hcd_to_xhci_priv(h) ((struct xhci_plat_priv *)hcd_to_xhci(h)->priv)
+diff --git a/drivers/usb/host/xhci-port.h b/drivers/usb/host/xhci-port.h
+--- a/drivers/usb/host/xhci-port.h
++++ b/drivers/usb/host/xhci-port.h
+@@ -5,7 +5,8 @@
+ #define PORT_CONNECT	(1 << 0)
+ /* true: port enabled */
+ #define PORT_PE		(1 << 1)
+-/* bit 2 reserved and zeroed */
++/* true: port is tunneling traffic over USB4 */
++#define PORT_TM		(1 << 2)
+ /* true: port has an over-current condition */
+ #define PORT_OC		(1 << 3)
+ /* true: port reset signaling asserted */
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -4727,17 +4727,22 @@
+ 	return 0;
+ }
+ 
+-static int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
++int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
+ {
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+ 	struct xhci_port *port;
+ 	u32 capability;
+ 
+ 	/* Check if USB3 device at root port is tunneled over USB4 */
+-	if (hcd->speed >= HCD_USB3 && !udev->parent->parent) {
+-		port = xhci->usb3_rhub.ports[udev->portnum - 1];
++	if (hcd->speed >= HCD_USB3 && udev->parent && !udev->parent->parent) {
++		if (xhci->portsc_tunnel_reporting) {
++			port = xhci->usb3_rhub.ports[udev->portnum - 1];
++			if (xhci_portsc_readl(port) & PORT_TM)
++				udev->tunnel_mode = USB_LINK_TUNNELED;
++			else
++				udev->tunnel_mode = USB_LINK_NATIVE;
++		}
+ 
+-		udev->tunnel_mode = xhci_port_is_tunneled(xhci, port);
+ 		if (udev->tunnel_mode == USB_LINK_UNKNOWN)
+ 			dev_dbg(&udev->dev, "link tunnel state unknown\n");
+ 		else if (udev->tunnel_mode == USB_LINK_TUNNELED)
+@@ -4768,6 +4773,7 @@
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(xhci_update_device);
+ 
+ /*---------------------- USB 3.0 Link PM functions ------------------------*/
+ 
+@@ -5217,11 +5223,6 @@
+ 	return 0;
+ }
+ 
+-static int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
+-{
+-	return 0;
+-}
+-
+ static int xhci_enable_usb3_lpm_timeout(struct usb_hcd *hcd,
+ 			struct usb_device *udev, enum usb3_link_state state)
+ {
+@@ -5408,9 +5409,11 @@
+ 	 * quirks
+ 	 */
+ 	struct device		*dev = hcd->self.sysdev;
++	void __iomem		*base;
+ 	int			retval;
+ 	u32			hcs_params1;
+ 	u32			hc_capbase;
++	u32			tunnel_cap;
+ 
+ 	/* Accept arbitrarily long scatter-gather lists */
+ 	hcd->self.sg_tablesize = ~0;
+@@ -5431,6 +5434,7 @@
+ 	mutex_init(&xhci->mutex);
+ 	xhci->main_hcd = hcd;
+ 	xhci->cap_regs = hcd->regs;
++	base = &xhci->cap_regs->hc_capbase;
+ 	hc_capbase = readl(&xhci->cap_regs->hc_capbase);
+ 	if (hc_capbase == U32_MAX) {
+ 		xhci_warn(xhci, "Host controller not accessible, removed?\n");
+@@ -5448,6 +5452,11 @@
+ 	xhci->hcc_params = readl(&xhci->cap_regs->hcc_params);
+ 	if (xhci->hci_version > 0x100)
+ 		xhci->hcc_params2 = readl(&xhci->cap_regs->hcc_params2);
++	tunnel_cap = xhci_find_next_ext_cap(base, 0, XHCI_EXT_CAPS_USB3_TUNNELING);
++	if (tunnel_cap) {
++		xhci->portsc_tunnel_reporting =
++			!!(readl(base + tunnel_cap) & XHCI_USB3_TUNNELING_SUPPORTED);
++	}
+ 
+ 	xhci->dma_mask_bits = 64;
+ 	xhci->max_slots = min(FIELD_GET(HCS_SLOTS_MASK, hcs_params1), MAX_HC_SLOTS);
+@@ -5662,6 +5671,8 @@
+ 			drv->update_hub_device = over->update_hub_device;
+ 		if (over->hub_control)
+ 			drv->hub_control = over->hub_control;
++		if (over->update_device)
++			drv->update_device = over->update_device;
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(xhci_init_driver);
+diff --git a/drivers/usb/host/xhci.h b/drivers/usb/host/xhci.h
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1667,6 +1667,7 @@
+ 	/* cached extended protocol port capabilities */
+ 	struct xhci_port_cap	*port_caps;
+ 	unsigned int		num_port_caps;
++	bool			portsc_tunnel_reporting;
+ 	/* Compliance Mode Recovery Data */
+ 	struct timer_list	comp_mode_recovery_timer;
+ 	u32			port_status_u0;
+@@ -1698,6 +1699,7 @@
+ 			    struct usb_tt *tt, gfp_t mem_flags);
+ 	int (*hub_control)(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+ 			   u16 wIndex, char *buf, u16 wLength);
++	int (*update_device)(struct usb_hcd *hcd, struct usb_device *udev);
+ };
+ 
+ #define	XHCI_CFC_DELAY		10
+@@ -1983,15 +1985,18 @@
+ int xhci_hub_status_data(struct usb_hcd *hcd, char *buf);
+ int xhci_find_raw_port_number(struct usb_hcd *hcd, int port1);
+ struct xhci_hub *xhci_get_rhub(struct usb_hcd *hcd);
+-enum usb_link_tunnel_mode xhci_port_is_tunneled(struct xhci_hcd *xhci,
+-						struct xhci_port *port);
+ void xhci_hc_died(struct xhci_hcd *xhci);
+ 
+ #ifdef CONFIG_PM
++int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev);
+ int xhci_bus_suspend(struct usb_hcd *hcd);
+ int xhci_bus_resume(struct usb_hcd *hcd);
+ unsigned long xhci_get_resuming_ports(struct usb_hcd *hcd);
+ #else
++static inline int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
++{
++	return 0;
++}
+ #define	xhci_bus_suspend	NULL
+ #define	xhci_bus_resume		NULL
+ #define	xhci_get_resuming_ports	NULL
+diff --git a/drivers/usb/typec/mux/ps883x.c b/drivers/usb/typec/mux/ps883x.c
+--- a/drivers/usb/typec/mux/ps883x.c
++++ b/drivers/usb/typec/mux/ps883x.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/usb/pd.h>
+@@ -83,10 +84,31 @@
+ 	bool disable_usb4;
+ };
+ 
+-static bool ps883x_should_disable_usb4(void)
++/* Keep the upstream fallback unless explicitly testing this board. */
++static bool nm14_usb4_test;
++module_param(nm14_usb4_test, bool, 0444);
++MODULE_PARM_DESC(nm14_usb4_test, "Allow experimental USB4 on Medion SS0");
++
++static bool ps883x_should_disable_usb4(struct device *dev)
+ {
+ 	const char * const *compat;
+ 
++	if (IS_ENABLED(CONFIG_USB4_QCOM) && nm14_usb4_test &&
++	    of_machine_is_compatible("medion,sprchrgd14s1")) {
++		struct device_node *router;
++		bool wired;
++
++		router = of_graph_get_remote_node(dev->of_node, 3, 0);
++		wired = of_device_is_compatible(router, "qcom,x1e80100-usb4-hr") &&
++			of_device_is_available(router);
++		of_node_put(router);
++		if (wired) {
++			dev_info(dev, "NM14 SS0 USB4 retimer enabled on request\n");
++			return false;
++		}
++	}
++
++
+ 	for (compat = ps883x_disable_usb4_compats; *compat; compat++) {
+ 		if (of_machine_is_compatible(*compat))
+ 			return true;
+@@ -174,10 +196,23 @@
+ 	retimer->in_reset = true;
+ }
+ 
++/* Must be called with the vregs enabled and the reset line asserted */
++static void ps883x_release_reset(struct ps883x_retimer *retimer)
++{
++	/* Let VDD IO stabilize before releasing reset */
++	msleep(20);
++
++	gpiod_set_value(retimer->reset_gpio, 0);
++
++	/* firmware initialization delay */
++	msleep(60);
++}
++
+ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
+ 			    int cfg1, int cfg2, bool reset)
+ {
+ 	struct device *dev = &retimer->client->dev;
++	unsigned int reg;
+ 	int ret;
+ 
+ 	if (reset) {
+@@ -189,12 +224,25 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		gpiod_set_value(retimer->reset_gpio, 0);
+-
+-		/* firmware initialization delay */
+-		msleep(60);
++		ps883x_release_reset(retimer);
+ 
+ 		retimer->in_reset = false;
++
++		/*
++		 * Start from a disconnected state. Without it, a USB 3
++		 * device plugged in with the reversed orientation is not
++		 * detected.
++		 */
++		for (reg = REG_USB_PORT_CONN_STATUS_0; reg <= REG_USB_PORT_CONN_STATUS_2; reg++) {
++			ret = regmap_write(retimer->regmap, reg, 0);
++			if (ret) {
++				dev_err(dev, "failed to clear conn_status_%u: %d\n", reg, ret);
++				ps883x_reset(retimer);
++				return ret;
++			}
++		}
++
++		fsleep(10000);
+ 	}
+ 
+ 	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_0, cfg0);
+@@ -251,8 +299,7 @@
+ 				cfg0 |= CONN_STATUS_0_USB_3_1_CONNECTED;
+ 				fallthrough;
+ 			case TYPEC_DP_STATE_C:
+-				cfg1 |= CONN_STATUS_1_DP_SINK_REQUESTED |
+-					CONN_STATUS_1_DP_PIN_ASSIGNMENT_C_D;
++				cfg1 |= CONN_STATUS_1_DP_PIN_ASSIGNMENT_C_D;
+ 				break;
+ 			default: /* MODE_E */
+ 				break;
+@@ -333,6 +380,16 @@
+ 		if (retimer->in_reset)
+ 			return 0;
+ 
++		/*
++		 * Nothing is connected. This also powers off a retimer the
++		 * firmware left configured for an empty port, as no mode
++		 * switch event follows in that case.
++		 */
++		if (orientation == TYPEC_ORIENTATION_NONE) {
++			ps883x_reset(retimer);
++			return 0;
++		}
++
+ 		ret = regmap_assign_bits(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
+ 					 CONN_STATUS_0_ORIENTATION_REVERSED,
+ 					 orientation == TYPEC_ORIENTATION_REVERSE);
+@@ -422,7 +479,7 @@
+ 
+ 	retimer->client = client;
+ 
+-	retimer->disable_usb4 = ps883x_should_disable_usb4();
++	retimer->disable_usb4 = ps883x_should_disable_usb4(dev);
+ 	if (retimer->disable_usb4)
+ 		dev_info(dev, "USB4 disabled until platform USB4 support is complete\n");
+ 
+@@ -477,16 +534,17 @@
+ 	if (regmap_test_bits(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
+ 			     CONN_STATUS_0_CONNECTION_PRESENT) == 1) {
+ 		gpiod_direction_output(retimer->reset_gpio, 0);
++
++		/* Track the orientation the firmware configured */
++		if (regmap_test_bits(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
++				     CONN_STATUS_0_ORIENTATION_REVERSED) == 1)
++			retimer->orientation = TYPEC_ORIENTATION_REVERSE;
++		else
++			retimer->orientation = TYPEC_ORIENTATION_NORMAL;
+ 	} else {
+ 		gpiod_direction_output(retimer->reset_gpio, 1);
+ 
+-		/* VDD IO supply enable to reset release delay */
+-		usleep_range(4000, 14000);
+-
+-		gpiod_set_value(retimer->reset_gpio, 0);
+-
+-		/* firmware initialization delay */
+-		msleep(60);
++		ps883x_release_reset(retimer);
+ 
+ 		/* make sure device is accessible */
+ 		ret = regmap_read(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
+@@ -497,10 +555,10 @@
+ 				ret = -EIO;
+ 			goto err_clk_disable;
+ 		}
+-	}
+ 
+-	/* Keep the retimer in reset until a Type-C notification comes */
+-	ps883x_reset(retimer);
++		/* Keep the retimer in reset until a Type-C notification comes */
++		ps883x_reset(retimer);
++	}
+ 
+ 	sw_desc.drvdata = retimer;
+ 	sw_desc.fwnode = dev_fwnode(dev);
+@@ -532,8 +590,7 @@
+ err_clk_disable:
+ 	clk_disable_unprepare(retimer->xo_clk);
+ err_vregs_disable:
+-	gpiod_set_value(retimer->reset_gpio, 1);
+-	ps883x_disable_vregs(retimer);
++	ps883x_reset(retimer);
+ err_mux_put:
+ 	typec_mux_put(retimer->typec_mux);
+ err_switch_put:
+@@ -553,7 +610,9 @@
+ 
+ 	clk_disable_unprepare(retimer->xo_clk);
+ 
+-	ps883x_disable_vregs(retimer);
++	/* Already disabled by ps883x_reset() if the retimer is powered off */
++	if (!retimer->in_reset)
++		ps883x_disable_vregs(retimer);
+ 
+ 	typec_mux_put(retimer->typec_mux);
+ 	typec_switch_put(retimer->typec_switch);
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1862,6 +1862,13 @@
+ 	if (ret < 0)
+ 		goto out_unlock;
+ 
++	/* Only the cached GET_CONNECTOR_CAPABILITY result, no extra command. */
++	if (!strcmp(dev_name(ucsi->dev), "pmic_glink.ucsi.0"))
++		dev_info(ucsi->dev,
++			 "NM14 UCSI con=%d version=%#06x len=%d cap=%*ph usb4=%d\n",
++			 con->num, ucsi->version, ret, clamp(ret, 0, 4), con->cap,
++			 !!UCSI_CONCAP_USB4_SUPPORT(con));
++
+ 	if (UCSI_CONCAP(con, OPMODE_DRP))
+ 		cap->data = TYPEC_PORT_DRD;
+ 	else if (UCSI_CONCAP(con, OPMODE_DFP))

@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+"""Hold a logind sleep inhibitor only while a guarded lid is closed."""
+import os
+from pathlib import Path
+from gi.repository import Gio, GLib
+
+MARKER = Path('/var/lib/medion-sleep/deckel-aktiv.json')
+NAME = 'org.freedesktop.login1'
+MANAGER = NAME + '.Manager'
+OBJECT = '/org/freedesktop/login1'
+FLAGS = Gio.DBusCallFlags.NONE
+
+def acquire(proxy):
+    arg = GLib.Variant('(ssss)', ('sleep', 'Medion Deckelschutz',
+        'Deckel geschlossen und letzte Rückkehr ungeklärt', 'block'))
+    result, descriptors = proxy.call_with_unix_fd_list_sync(
+        'Inhibit', arg, FLAGS, 3000, None, None)
+    return descriptors.get(result.unpack()[0])
+
+class Guard:
+    def __init__(self, proxy):
+        self.proxy = proxy
+        self.fd = None
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            print('Deckelwache freigegeben', flush=True)
+
+    def update(self, marked, closed, preparing):
+        if not (marked and closed) or preparing:
+            self.release()
+        elif self.fd is None:
+            self.fd = acquire(self.proxy)
+            print('Deckelwache aktiv, Standby vor Netzwerkabbau gesperrt', flush=True)
+
+    def refresh(self, *args):
+        try:
+            if not self.proxy.get_name_owner() or not MARKER.exists():
+                self.release()
+                return True
+            props = self.proxy.call_sync('org.freedesktop.DBus.Properties.GetAll',
+                GLib.Variant('(s)', (MANAGER,)), FLAGS, 2500, None).unpack()[0]
+            if not props['LidClosed'] and not props['PreparingForSleep']:
+                MARKER.unlink(missing_ok=True)
+                self.release()
+                print('Deckel offen, alte Deckelsperre automatisch freigegeben', flush=True)
+                return True
+            self.update(True, props['LidClosed'], props['PreparingForSleep'])
+        except (GLib.Error, OSError, KeyError) as err:
+            self.release()
+            print(err, flush=True)
+        return True
+
+    def reconnect(self, *args):
+        self.release()
+        self.refresh()
+
+def main():
+    if Path('/sys/class/dmi/id/board_name').read_text().strip() != 'NM14QX4':
+        return
+    proxy = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SYSTEM,
+        Gio.DBusProxyFlags.NONE, None, NAME, OBJECT, MANAGER, None)
+    guard = Guard(proxy)
+    monitor = Gio.File.new_for_path(str(MARKER)).monitor_file(Gio.FileMonitorFlags.NONE, None)
+    monitor.connect('changed', guard.refresh)
+    proxy.connect('notify::g-name-owner', guard.reconnect)
+    proxy.connect('g-properties-changed', lambda p, changes, invalid:
+        guard.refresh() if {'LidClosed','PreparingForSleep'}.intersection(
+            set(changes.unpack()).union(invalid)) else None)
+    proxy.connect('g-signal', lambda p, s, name, args:
+        guard.refresh() if name == 'PrepareForSleep' else None)
+    GLib.timeout_add_seconds(4, guard.refresh)
+    guard.refresh()
+    GLib.MainLoop().run()
+
+if __name__ == '__main__':
+    main()

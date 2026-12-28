@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -I
+"""Medion NM14QX4 BIOS 1.03. Handle lid lighting on charger or with external displays."""
+import sys,os,signal,time,runpy,subprocess
+from pathlib import Path
+from gi.repository import Gio,GLib,GLibUnix
+M=Path('/run/nm14qx4-lid-backlight/aktiv')
+NAME='org.freedesktop.login1'
+MANAGER=NAME+'.Manager'
+BUS='/org/freedesktop/login1'
+outputs=runpy.run_path(str(Path(__file__).with_name('nm14qx4-dock-outputs.py')))
+docked=outputs['docked']
+def read(p):return Path(p).read_text().strip()
+def board():
+    return (read('/sys/class/dmi/id/board_name')=='NM14QX4'
+        and read('/sys/class/dmi/id/board_vendor')=='MEDION'
+        and read('/sys/class/dmi/id/bios_version')=='1.03'
+        and Path('/sys/bus/i2c/devices/i2c-2/of_node').resolve()==Path('/sys/firmware/devicetree/base/soc@0/geniqup@bc0000/i2c@b94000'))
+def busy():
+    return any(Path(p).exists() for p in ('/sys/bus/i2c/devices/2-0076','/run/medion-ec-owner','/run/nm14-licht-kurz.aktiv'))
+def identify():
+    if not board() or busy():raise RuntimeError('Controller belegt oder unerwartete Hardware')
+    if subprocess.check_output(['/usr/sbin/i2ctransfer','-y','2','w1@0x76','0x0e','r4'],timeout=2).strip()!=b'0x03 0x00 0x00 0x01':
+        raise RuntimeError('Falsche Firmware')
+def send(value):
+    if value not in (3,4,0) or not M.exists() or busy() or not board():raise RuntimeError('Controller nicht verfügbar')
+    subprocess.run(['/usr/sbin/i2cset','-y','2','0x76','0x23',hex(value),'b'],timeout=2,check=True)
+    print({3:'EC Bildschirm aus',4:'EC Bildschirm an',0:'Medion EC Rückkehr'}[value],flush=True)
+def reset():
+    if not M.exists():return
+    for attempt in range(3):
+        try:
+            if M.stat().st_size==0:
+                send(4)
+                M.write_text('display-on')
+            time.sleep(.25)
+            send(0)
+            M.unlink(missing_ok=True)
+            return
+        except (OSError,subprocess.SubprocessError,RuntimeError):
+            if attempt==2:raise
+            time.sleep(.15)
+def transition(want):
+    if want and not M.exists():
+        identify()
+        M.touch(mode=0o600,exist_ok=False)
+        try:send(3)
+        except Exception:
+            reset()
+            raise
+    elif not want:reset()
+def state(proxy):
+    d=proxy.call_sync('org.freedesktop.DBus.Properties.GetAll',GLib.Variant('(s)',(MANAGER,)),Gio.DBusCallFlags.NONE,1500,None).unpack()[0]
+    return d['LidClosed'] and not d['PreparingForSleep'] and not d['PreparingForShutdown']
+def light_off(closed_awake):
+    if not closed_awake:
+        return False
+    # A power/monitor change is not a lid-open event. Keep the existing
+    # EC blank until open, PrepareForSleep or shutdown. An incomplete
+    # reset (nonempty marker) must finish even if the lid is closed.
+    if M.exists():
+        return M.stat().st_size==0
+    if outputs['quiet_lid'](True,outputs['mains'](),outputs['active']()):
+        return True
+    return docked()
+
+def main():
+    if sys.argv[1:]==['reset']:reset();return
+    if not board():raise RuntimeError('Falsches Gerät')
+    proxy=Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SYSTEM,Gio.DBusProxyFlags.NONE,None,NAME,BUS,MANAGER,None)
+    if sys.argv[1:]==['check']:
+        print('Deckel geschlossen und System wach',state(proxy),'Netz',outputs['mains'](),'Licht aus angefordert',light_off(state(proxy)),'Aktive externe Ausgänge',sorted(outputs['active']()),'Innenpanel aus mit externer Anzeige',docked(),'EC belegt',busy(),'Rückstellung offen',M.exists())
+        return
+    trial=sys.argv[1:]==['once']
+    if sys.argv[1:] and not trial:raise ValueError()
+    if trial and (M.exists() or state(proxy) or busy()):raise RuntimeError('Test nicht bereit')
+    loop=GLib.MainLoop()
+    failed=False
+    def update(*_):
+        nonlocal failed
+        try:
+            want=bool(proxy.get_name_owner()) and light_off(state(proxy))
+            if not want:failed=False
+            was=M.exists()
+            if not failed or not want:transition(want)
+            if trial and was and not M.exists():
+                print('Deckeltest abgeschlossen',flush=True)
+                loop.quit()
+        except (OSError,RuntimeError,GLib.Error,subprocess.SubprocessError) as err:
+            if not failed:print('Lichtsteuerung pausiert',err,flush=True)
+            failed=True
+            if M.exists() and not busy():reset()
+            if trial:loop.quit()
+        return False
+    def schedule(*_):
+        update()
+        for ms in (120,330,750,1600):GLib.timeout_add(ms,update)
+    def watch():
+        if M.exists() or proxy.get_cached_property('LidClosed') and proxy.get_cached_property('LidClosed').unpack():update()
+        return True
+    def stop(*args):
+        loop.quit()
+        return False
+    GLibUnix.signal_add(GLib.PRIORITY_HIGH,signal.SIGTERM,stop)
+    proxy.connect('notify::g-name-owner',schedule)
+    proxy.connect('g-properties-changed',lambda p,d,i:schedule() if {'LidClosed','PreparingForSleep','PreparingForShutdown'}.intersection(set(d.unpack()).union(i)) else None)
+    proxy.connect('g-signal',lambda p,s,n,a:schedule() if n in ('PrepareForSleep','PrepareForShutdown') else None)
+    proxy.get_connection().signal_subscribe('org.freedesktop.UPower',
+        'org.freedesktop.DBus.Properties','PropertiesChanged','/org/freedesktop/UPower',
+        'org.freedesktop.UPower',Gio.DBusSignalFlags.NONE,schedule,None)
+    GLib.timeout_add_seconds(3,watch)
+    if trial:GLib.timeout_add_seconds(180,stop)
+    try:
+        schedule()
+        loop.run()
+    finally:reset()
+if __name__=='__main__':main()

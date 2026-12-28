@@ -1,0 +1,74 @@
+From: Multiple Upstream Authors & Community Contributors <linux-sound@vger.kernel.org>
+Subject: [PATCH 7/9] ASoC: qcom / wcd938x: X1E80100 AudioReach adjustments + read-only volatile MBHC controls
+
+Upstream Attribution & Separation of Work:
+- `audioreach.c` / `q6apm-lpass-dais.c` X1E80100 DSP adaptations: `linux-omarchy-aarch64`.
+- Original bugfix from this repository (standalone in `upstream-07`):
+  Mark `HPH Type` and `HPHL/HPHR Impedance` controls `READ | VOLATILE` in `wcd938x.c` (`upstream-07`).
+---
+
+diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -2528,16 +2528,23 @@
+ 	return 0;
+ }
+ 
++#define WCD938X_SOC_SINGLE_RO_EXT(xname, xshift, xmax, xhandler_get) \
++{	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = (xname), \
++	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE, \
++	.info = snd_soc_info_volsw, \
++	.get = (xhandler_get), \
++	.private_value = SOC_SINGLE_VALUE(0, xshift, 0, xmax, 0, 0) }
++
+ static const struct snd_kcontrol_new hph_type_detect_controls[] = {
+-	SOC_SINGLE_EXT("HPH Type", 0, 0, WCD_MBHC_HPH_STEREO, 0,
+-		       wcd938x_get_hph_type, NULL),
++	WCD938X_SOC_SINGLE_RO_EXT("HPH Type", 0, WCD_MBHC_HPH_STEREO,
++				  wcd938x_get_hph_type),
+ };
+ 
+ static const struct snd_kcontrol_new impedance_detect_controls[] = {
+-	SOC_SINGLE_EXT("HPHL Impedance", 0, 0, INT_MAX, 0,
+-		       wcd938x_hph_impedance_get, NULL),
+-	SOC_SINGLE_EXT("HPHR Impedance", 0, 1, INT_MAX, 0,
+-		       wcd938x_hph_impedance_get, NULL),
++	WCD938X_SOC_SINGLE_RO_EXT("HPHL Impedance", 0, INT_MAX,
++				  wcd938x_hph_impedance_get),
++	WCD938X_SOC_SINGLE_RO_EXT("HPHR Impedance", 1, INT_MAX,
++				  wcd938x_hph_impedance_get),
+ };
+ 
+ static int wcd938x_mbhc_init(struct snd_soc_component *component)
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -308,6 +308,9 @@
+ 
+ void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels)
+ {
++	/* Unused slots must be zero for the codec DMA channel mask. */
++	memset(ch_map, 0, AR_PCM_MAX_NUM_CHANNEL);
++
+ 	if (num_channels == 1) {
+ 		ch_map[0] =  PCM_CHANNEL_FL;
+ 	} else if (num_channels == 2) {
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -99,6 +99,7 @@
+ 				tx_num);
+ 			return -EINVAL;
+ 		}
++		memset(cfg->channel_map, 0, sizeof(cfg->channel_map));
+ 		for (i = 0; i < tx_num; i++)
+ 			cfg->channel_map[i] = tx_ch_mask[i];
+ 
+@@ -123,6 +124,7 @@
+ 				rx_num);
+ 			return -EINVAL;
+ 		}
++		memset(cfg->channel_map, 0, sizeof(cfg->channel_map));
+ 		for (i = 0; i < rx_num; i++)
+ 			cfg->channel_map[i] = rx_ch_mask[i];
+ 

@@ -1,0 +1,69 @@
+#!/usr/bin/python3 -I
+"""Optional local TPM2 LUKS2 enrollment helper for NM14QX4 with Qualcomm SPSS TPM2."""
+import json, os, re, subprocess, sys, tempfile
+from pathlib import Path as P
+
+os.umask(0o077)
+os.environ.clear()
+os.environ.update(PATH='/usr/sbin:/usr/bin', LANG='de_DE.UTF-8', HOME='/root', TERM='linux')
+
+def check(ok, msg):
+    if not ok:
+        sys.exit(msg)
+
+def get(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
+
+def run(*cmd):
+    subprocess.run(cmd, check=True)
+
+def read(p):
+    return P(p).read_text().strip()
+
+def meta(dev):
+    return json.loads(get('cryptsetup', 'luksDump', '--dump-json-metadata', dev))
+
+check(os.geteuid() == 0, 'Bitte mit sudo ausführen.')
+check(sys.argv[1:] in ([], ['einrichten']), 'Aufruf mit: sudo medion-tpm [einrichten]')
+check(read('/sys/class/dmi/id/board_name') == 'NM14QX4', 'Nur für Mainboard NM14QX4 vorgesehen.')
+cmd = read('/proc/cmdline').split()
+check('rd.live.image' not in cmd, 'Nicht aus dem Live-System heraus ausführen.')
+check(P('/dev/tpmrm0').is_char_device() and P('/sys/class/tpm/tpm0/device/driver').resolve().name == 'tpm_qcom_spss', 'Qualcomm-SPSS-TPM2 (/dev/tpmrm0) fehlt.')
+
+src = get('findmnt', '-nro', 'SOURCE', '/').split('[')[0]
+parents = json.loads(get('lsblk', '-sJp', '-o', 'NAME,FSTYPE,UUID', src))['blockdevices']
+def allnodes(nodes):
+    for n in nodes:
+        yield n
+        yield from allnodes(n.get('children', []))
+
+luks = [n for n in allnodes(parents) if n['fstype'] == 'crypto_LUKS']
+check(len(luks) == 1, 'Genau ein verschlüsseltes LUKS2-Systemlaufwerk erforderlich.')
+dev = luks[0]['name']
+uuid = luks[0]['uuid']
+check(uuid and get('cryptsetup', 'luksUUID', dev) == uuid, 'LUKS-UUID konnte nicht verifiziert werden.')
+
+ids = [0, 2, 4, 7, 9, 11, 12]
+vals = {}
+for n in ids:
+    v = read(f'/sys/class/tpm/tpm0/pcr-sha256/{n}').lower()
+    check(re.fullmatch('[a-f0-9]{64}', v) and 0 < int(v, 16) < 2**256 - 1, f'Ungültiger TPM-Messwert in PCR {n}.')
+    vals[n] = v
+
+before = meta(dev)
+run('systemd-cryptenroll', dev)
+if not sys.argv[1:]:
+    sys.exit(0)
+
+check(sys.stdin.isatty() and sys.stderr.isatty(), 'Interaktives lokales Terminal erforderlich.')
+print('Hinweis: Die Passphrase in Slot 0 bleibt als dauerhafte Reserve erhalten.')
+check(input('Zum Einrichten der TPM2-Entsperrung JA eingeben: ') == 'JA', 'Abgebrochen.')
+
+base = P('/var/lib/medion-luks')
+base.mkdir(mode=0o700, exist_ok=True)
+backup = P(tempfile.mkdtemp(dir=base)) / 'header.luks2'
+run('cryptsetup', 'luksHeaderBackup', dev, '--header-backup-file', str(backup))
+
+policy = '+'.join(f'{n}:sha256={vals[n]}' for n in ids)
+run('systemd-cryptenroll', '--tpm2-device=/dev/tpmrm0', '--tpm2-with-pin=no', '--tpm2-pcrs=' + policy, dev)
+print('TPM2-Entsperrung erfolgreich eingetragen. Bitte beim nächsten Neustart die Passphrase zur Sicherheit bereithalten.')

@@ -1,0 +1,22 @@
+[Unit]
+Description=NM14QX4 Schutz vor wiederholtem Deckelstandby
+After=systemd-logind.service
+Wants=systemd-logind.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/nm14qx4-lid-guard
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/medion-sleep
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+
+[Install]
+WantedBy=multi-user.target

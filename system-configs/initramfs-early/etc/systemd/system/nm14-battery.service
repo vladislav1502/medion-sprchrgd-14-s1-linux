@@ -1,0 +1,11 @@
+[Unit]
+Description=NM14 power supplies after the initial udev scan
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=systemd-udev-trigger.service systemd-modules-load.service
+Before=systemd-battery-check.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=10s
+ExecStart=/usr/bin/modprobe qcom_battmgr

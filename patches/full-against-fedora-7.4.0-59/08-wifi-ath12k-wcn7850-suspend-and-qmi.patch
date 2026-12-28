@@ -1,0 +1,69 @@
+From: Qualcomm ath12k Contributors & Community Adaptation <linux-wireless@vger.kernel.org>
+Subject: [PATCH 8/9] wifi: ath12k: Restore WCN7850 2-letter regulatory country code on firmware resume
+
+Upstream Attribution:
+- Adapted from the Qualcomm `ath12k` country-code restore proposal on `linux-wireless`
+  (`df37460e-f8ba-4e11-b412-4aa8b17cd32e@oss.qualcomm.com`), made non-fatal when no
+  prior country code was set.
+---
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -248,6 +248,38 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	/*
++	 * WCN7850: WCN7850 loses the driver's country during firmware
++	 * restart. Reuse the driver's 11d/board selection when valid.
++	 * Based on Stian Knudsen's ath12k country-on-resume proposal.
++	 * Keep resume working even if this optional request fails.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7850_HW20 &&
++	    ab->hw_params->current_cc_support) {
++		struct wmi_set_current_country_arg cc = {};
++		struct ath12k *ar = ab->pdevs[0].ar;
++
++		if (!ar)
++			return 0;
++
++		memcpy(cc.alpha2, ar->alpha2, 2);
++		if (cc.alpha2[0] < 'A' || cc.alpha2[0] > 'Z' ||
++		    cc.alpha2[1] < 'A' || cc.alpha2[1] > 'Z') {
++			ath12k_info(ab, "WCN7850: no saved country, keeping firmware discovery\n");
++			return 0;
++		}
++
++		reinit_completion(&ar->regd_update_completed);
++		ret = ath12k_wmi_send_set_current_country_cmd(ar, &cc);
++		if (ret) {
++			complete_all(&ar->regd_update_completed);
++			ath12k_warn(ab, "WCN7850: country restore request failed: %d\n",
++				    ret);
++		} else {
++			ath12k_info(ab, "WCN7850: country restore request sent\n");
++		}
++	}
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ath12k_core_resume);
+diff --git a/drivers/net/wireless/ath/ath12k/qmi.c b/drivers/net/wireless/ath/ath12k/qmi.c
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -2697,10 +2697,10 @@
+ 	if (!vaddr) {
+ 		if (chunk->size > ab->hw_params->qmi_max_chunk_size) {
+ 			ab->qmi.target_mem_delayed = true;
+-			ath12k_warn(ab,
+-				    "qmi dma allocation failed (%zu B type %u), will try later with small size\n",
+-				    size,
+-				    chunk->type);
++			ath12k_dbg(ab, ATH12K_DBG_QMI,
++				   "qmi dma allocation failed (%zu B type %u), will try later with small size\n",
++				   size,
++				   chunk->type);
+ 			ath12k_qmi_free_target_mem_chunk(ab);
+ 			return -EAGAIN;
+ 		}

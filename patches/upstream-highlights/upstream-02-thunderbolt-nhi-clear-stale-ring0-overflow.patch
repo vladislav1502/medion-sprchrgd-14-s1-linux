@@ -1,0 +1,51 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] thunderbolt: nhi: Clear stale pre-VALID RX and overflow latch on ring start
+
+On Qualcomm X1E80100 USB4 host routers, router firmware initialization can
+latch a stale ring-notify / RX-overflow bit on Ring 0 before RING_VALID is
+asserted, triggering spurious 'ring 0 rx overflow' errors on boot. Clear both
+RX and OVF status bits in REG_RING_INT_CLEAR right after enabling RING_VALID
+when QUIRK_AUTO_CLEAR_INT is not set, and initialize nhi->lock before enabling
+interrupts in nhi_probe().
+---
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -778,6 +778,22 @@
+ 		ring_iowrite32desc(ring, (frame_size << 16) | ring->size, 12);
+ 		ring_iowrite32options(ring, sof_eof_mask, 4);
+ 		ring_iowrite32options(ring, flags, 0);
++
++		/*
++		 * Clear any stale ring-notify / RX-overflow status bit latched
++		 * by router firmware init while the ring was still !VALID.
++		 */
++		if (!ring->is_tx && !(ring->nhi->quirks & QUIRK_AUTO_CLEAR_INT)) {
++			int rx_bit = ring_interrupt_index(ring);
++			int ovf_bit = 2 * ring->nhi->hop_count + ring->hop;
++
++			iowrite32(BIT(rx_bit % 32),
++				  ring->nhi->iobase + REG_RING_INT_CLEAR +
++				  4 * (rx_bit / 32));
++			iowrite32(BIT(ovf_bit % 32),
++				  ring->nhi->iobase + REG_RING_INT_CLEAR +
++				  4 * (ovf_bit / 32));
++		}
+ 	}
+ 
+ 	/*
+@@ -1333,11 +1349,11 @@
+ 	/* In case someone left them on. */
+ 	nhi_disable_interrupts(nhi);
+ 
++	/* A threaded interrupt can run as soon as the IRQ is registered. */
++	spin_lock_init(&nhi->lock);
+ 	res = nhi->ops->init_interrupts(nhi);
+ 	if (res)
+ 		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
+-
+-	spin_lock_init(&nhi->lock);
+ 
+ 	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+ 	if (res)

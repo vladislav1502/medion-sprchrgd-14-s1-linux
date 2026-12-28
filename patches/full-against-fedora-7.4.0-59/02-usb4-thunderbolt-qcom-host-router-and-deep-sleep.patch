@@ -1,0 +1,5496 @@
+From: Konrad Dybcio, Wesley Cheng (Qualcomm), Val Packett, Jim Martin & Community Fixes <linux-arm-msm@vger.kernel.org>
+Subject: [PATCH 2/9] thunderbolt: qcom: Qualcomm USB4 host router RFC + s2idle XO/OPP deep-sleep & Ring-0 fixes
+
+Upstream Attribution & Separation of Work:
+- Qualcomm USB4 host router (`drivers/thunderbolt/qcom.c`, NHI hooks, `clk-regmap-phy-mux`,
+  `pcie-qcom-usb4`): Konrad Dybcio & Wesley Cheng (Copyright (c) Qualcomm Technologies, Inc.,
+  `[RFC DNM PATCH 00/15] Qualcomm USB4 host router`), Val Packett, and Jim Martin
+  (`valpackett/linux-qclaptops` `uwu-next`).
+- Original bugfixes from this repository layered on top (standalone in `upstream-01`, `upstream-02`):
+  1. Release 19.2 MHz `bi_tcxo` mux clocks and `5 GB/s` DDR + `CX=256` OPP votes in
+     `qcusb4_enter_sleep()` + add `qcom_usb4_pm_ops` (`0 ms` keep-asleep across `s2idle`)
+     + `DL_FLAG_STATELESS` supplier links (`upstream-01`).
+  2. Clear stale pre-`RING_VALID` RX and RX-overflow latches in `nhi.c` (`upstream-02`).
+---
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -23276,6 +23276,16 @@
+ F:	Documentation/devicetree/bindings/spmi/qcom,*spmi-pmic-arb*.yaml
+ F:	drivers/spmi/spmi-pmic-arb.c
+ 
++QUALCOMM SPSS TPM AND SECURE STORAGE DRIVERS
++M:	Antheas Kapenekakis <lkml@antheas.dev>
++L:	linux-integrity@vger.kernel.org
++L:	linux-arm-msm@vger.kernel.org
++S:	Maintained
++F:	drivers/char/tpm/tpm_qcom_spss.c
++F:	drivers/firmware/qcom/qcom_spss_nvm.c
++F:	drivers/rpmsg/qcom_glink_spss.c
++F:	include/linux/firmware/qcom/spss.h
++
+ QUALCOMM TEE (QCOMTEE) DRIVER
+ M:	Amirreza Zarrabi <amirreza.zarrabi@oss.qualcomm.com>
+ L:	linux-arm-msm@vger.kernel.org
+diff --git a/drivers/clk/qcom/clk-regmap-phy-mux.c b/drivers/clk/qcom/clk-regmap-phy-mux.c
+--- a/drivers/clk/qcom/clk-regmap-phy-mux.c
++++ b/drivers/clk/qcom/clk-regmap-phy-mux.c
+@@ -15,6 +15,8 @@
+ #define PHY_MUX_PHY_SRC		0
+ #define PHY_MUX_REF_SRC		2
+ 
++#define XO_RATE			19200000UL
++
+ static inline struct clk_regmap_phy_mux *to_clk_regmap_phy_mux(struct clk_regmap *clkr)
+ {
+ 	return container_of(clkr, struct clk_regmap_phy_mux, clkr);
+@@ -60,3 +62,73 @@
+ 	.is_enabled = phy_mux_is_enabled,
+ };
+ EXPORT_SYMBOL_GPL(clk_regmap_phy_mux_ops);
++
++/*
++ * Rate-based variant, for USB4 clocks.
++ *
++ * The sole reason this hw exists is to let the branch clock downstream of it
++ * keep running with the PHY disengaged. That is not possible with the
++ * enabled-status based implementation above, as "enabled" is hijacked to mean
++ * "use fast/PHY source" and "disabled" to mean "use XO source": the mux enable
++ * state follows that of the child branch, making the desired "child enabled,
++ * MUX @ XO" combination impossible.
++ *
++ * This variant implements ratesetting instead. Because PHY clock rates may
++ * change at runtime and aren't really deterministic from Linux, ULONG_MAX is
++ * taken as "fast clock" and 19.2 MHz as XO. The branches in question already
++ * set CLK_SET_RATE_PARENT, so everything works out.
++ */
++static unsigned long phy_mux_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
++{
++	struct clk_regmap *clkr = to_clk_regmap(hw);
++	struct clk_regmap_phy_mux *phy_mux = to_clk_regmap_phy_mux(clkr);
++	u32 val;
++
++	regmap_read(clkr->regmap, phy_mux->reg, &val);
++
++	switch (FIELD_GET(PHY_MUX_MASK, val)) {
++	case PHY_MUX_PHY_SRC:
++		return ULONG_MAX;
++	case PHY_MUX_REF_SRC:
++		return XO_RATE;
++	default:
++		return 0;
++	}
++}
++
++static int phy_mux_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	if (req->rate == XO_RATE || req->rate == ULONG_MAX)
++		return 0;
++
++	return -EINVAL;
++}
++
++static int phy_mux_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate)
++{
++	struct clk_regmap *clkr = to_clk_regmap(hw);
++	struct clk_regmap_phy_mux *phy_mux = to_clk_regmap_phy_mux(clkr);
++	u32 val;
++
++	switch (rate) {
++	case XO_RATE:
++		val = PHY_MUX_REF_SRC;
++		break;
++	case ULONG_MAX:
++		val = PHY_MUX_PHY_SRC;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return regmap_update_bits(clkr->regmap, phy_mux->reg,
++				  PHY_MUX_MASK,
++				  FIELD_PREP(PHY_MUX_MASK, val));
++}
++
++const struct clk_ops clk_regmap_phy_mux_rate_ops = {
++	.recalc_rate = phy_mux_recalc_rate,
++	.determine_rate = phy_mux_determine_rate,
++	.set_rate = phy_mux_set_rate,
++};
++EXPORT_SYMBOL_GPL(clk_regmap_phy_mux_rate_ops);
+diff --git a/drivers/clk/qcom/clk-regmap-phy-mux.h b/drivers/clk/qcom/clk-regmap-phy-mux.h
+--- a/drivers/clk/qcom/clk-regmap-phy-mux.h
++++ b/drivers/clk/qcom/clk-regmap-phy-mux.h
+@@ -30,4 +30,12 @@
+ 
+ extern const struct clk_ops clk_regmap_phy_mux_ops;
+ 
++/*
++ * Rate-based variant used by the x1e80100 USB4 clock muxes only: the mux is
++ * selected by clk_set_rate() (ULONG_MAX = PHY source, 19.2 MHz = XO source)
++ * instead of by enable/disable, so the branch clock can stay enabled while the
++ * mux is parked on the XO source. See clk-regmap-phy-mux.c.
++ */
++extern const struct clk_ops clk_regmap_phy_mux_rate_ops;
++
+ #endif
+diff --git a/drivers/clk/qcom/gcc-x1e80100.c b/drivers/clk/qcom/gcc-x1e80100.c
+--- a/drivers/clk/qcom/gcc-x1e80100.c
++++ b/drivers/clk/qcom/gcc-x1e80100.c
+@@ -535,7 +535,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_dp0_clk_src",
+ 			.parent_data = gcc_parent_data_13,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -546,7 +546,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_dp1_clk_src",
+ 			.parent_data = gcc_parent_data_14,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -557,7 +557,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_p2rr2p_pipe_clk_src",
+ 			.parent_data = gcc_parent_data_15,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -568,7 +568,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_pcie_pipe_mux_clk_src",
+ 			.parent_data = gcc_parent_data_16,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -579,7 +579,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_rx0_clk_src",
+ 			.parent_data = gcc_parent_data_17,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -590,7 +590,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_rx1_clk_src",
+ 			.parent_data = gcc_parent_data_18,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -601,7 +601,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_0_phy_sys_clk_src",
+ 			.parent_data = gcc_parent_data_19,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -612,7 +612,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_dp0_clk_src",
+ 			.parent_data = gcc_parent_data_20,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -623,7 +623,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_dp1_clk_src",
+ 			.parent_data = gcc_parent_data_21,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -634,7 +634,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_p2rr2p_pipe_clk_src",
+ 			.parent_data = gcc_parent_data_22,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -645,7 +645,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_pcie_pipe_mux_clk_src",
+ 			.parent_data = gcc_parent_data_23,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -656,7 +656,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_rx0_clk_src",
+ 			.parent_data = gcc_parent_data_24,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -667,7 +667,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_rx1_clk_src",
+ 			.parent_data = gcc_parent_data_25,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -678,7 +678,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_1_phy_sys_clk_src",
+ 			.parent_data = gcc_parent_data_26,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -689,7 +689,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_dp0_clk_src",
+ 			.parent_data = gcc_parent_data_27,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -700,7 +700,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_dp1_clk_src",
+ 			.parent_data = gcc_parent_data_28,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -711,7 +711,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_p2rr2p_pipe_clk_src",
+ 			.parent_data = gcc_parent_data_29,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -722,7 +722,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_pcie_pipe_mux_clk_src",
+ 			.parent_data = gcc_parent_data_30,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -733,7 +733,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_rx0_clk_src",
+ 			.parent_data = gcc_parent_data_31,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -744,7 +744,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_rx1_clk_src",
+ 			.parent_data = gcc_parent_data_32,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+@@ -755,7 +755,7 @@
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_usb4_2_phy_sys_clk_src",
+ 			.parent_data = gcc_parent_data_33,
+-			.ops = &clk_regmap_phy_mux_ops,
++			.ops = &clk_regmap_phy_mux_rate_ops,
+ 		},
+ 	},
+ };
+diff --git a/drivers/pci/controller/dwc/Kconfig b/drivers/pci/controller/dwc/Kconfig
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -330,6 +330,18 @@
+ 	  PCIe controller uses the DesignWare core plus Qualcomm-specific
+ 	  hardware wrappers.
+ 
++config PCIE_QCOM_USB4
++	bool "Qualcomm PCIe root complex behind a USB4 host router"
++	depends on OF && (ARCH_QCOM || COMPILE_TEST)
++	depends on PCI_MSI
++	select PCIE_DW_HOST
++	help
++	  Say Y here to support the PCIe root complexes of Qualcomm Glymur
++	  that carry the PCIe tunnels of its USB4 host routers. They are
++	  started and stopped by the USB4 host router driver as devices are
++	  plugged in, and are needed for the PCIe devices of USB4 and
++	  Thunderbolt docks, drive enclosures and graphics enclosures.
++
+ config PCIE_QCOM_EP
+ 	tristate "Qualcomm PCIe controller (endpoint mode)"
+ 	depends on OF && (ARCH_QCOM || COMPILE_TEST)
+diff --git a/drivers/pci/controller/dwc/Makefile b/drivers/pci/controller/dwc/Makefile
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -22,6 +22,7 @@
+ obj-$(CONFIG_PCIE_QCOM_COMMON) += pcie-qcom-common.o
+ obj-$(CONFIG_PCIE_QCOM) += pcie-qcom.o
+ obj-$(CONFIG_PCIE_QCOM_EP) += pcie-qcom-ep.o
++obj-$(CONFIG_PCIE_QCOM_USB4) += pcie-qcom-usb4.o
+ obj-$(CONFIG_PCIE_ARMADA_8K) += pcie-armada8k.o
+ obj-$(CONFIG_PCIE_ARTPEC6) += pcie-artpec6.o
+ obj-$(CONFIG_PCIE_ROCKCHIP_DW) += pcie-dw-rockchip.o
+diff --git a/drivers/pci/controller/dwc/pcie-qcom-usb4.c b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+--- a/drivers/pci/controller/dwc/pcie-qcom-usb4.c
++++ b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+@@ -0,0 +1,957 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm PCIe root complex behind a USB4 host router
++ *
++ * Each USB4 host router of the Glymur and X1E80100 SoCs has a DesignWare root complex of
++ * its own, whose only link is the PCIe tunnel that router carries. It has no
++ * PHY and no PERST# pin: the router's PCIe adapter stands where the PHY would
++ * be, and PERST# is a request the router passes on to the tunnel.
++ *
++ * The device exists only while a tunnel does. The USB4 host router driver
++ * creates it, from the router's child node, once the connection manager has
++ * set the tunnel up and the router reports it, and removes it before the
++ * router stops. Probing therefore brings the link up and enumerates what is
++ * behind it, and nothing here touches the controller without a tunnel.
++ *
++ * NM14QX4: the NHI's DMA domain is not a PCIe IOMMU. Reject an
++ * incomplete host description before touching the RC. The CM keeps
++ * PCIe disabled independently until the platform path is verified.
++ *
++ * The root port is a hot-plug slot, as on Windows. A link that went down is
++ * not trained again by the controller until the controller is reset, and
++ * nothing may use the controller while it is: the Windows driver resets it
++ * only between hiding the root bridge and announcing it again. So when the
++ * link drops the driver gives the device up, and the router driver creates a
++ * new one if the tunnel is still there. For the same reason the root port
++ * offers no reset of the bus below it.
++ *
++ * The order of operations and the register values follow the Windows driver
++ * for these controllers (qcppx8480.sys); registers it writes whose meaning is
++ * not established are named by their offset.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interconnect.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iommu.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/pci.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++
++#include "../../pci.h"
++#include "pcie-designware.h"
++
++/* PARF registers */
++#define PARF_SYS_CTRL				0x00
++#define PARF_ECAM_BLOCKER_EN			BIT(26)
++#define PARF_PM_CTRL				0x20
++#define PARF_REQ_NOT_ENTR_L1			BIT(5)
++#define PARF_LTSSM				0x1b0
++#define PARF_LTSSM_EN				BIT(8)
++#define PARF_LTSSM_STATE			GENMASK(5, 0)
++#define PARF_SLV_DBI_ELBI			0x1b4
++#define PARF_SLV_DBI_ELBI_OFFSET		GENMASK(11, 0)
++#define PARF_INT_ALL_STATUS			0x224
++#define PARF_INT_ALL_CLEAR			0x228
++#define PARF_INT_ALL_MASK			0x22c
++#define PARF_INT_ALL_LINK_DOWN			BIT(1)
++#define PARF_DBI_BASE_ADDR_V2			0x350
++#define PARF_DBI_BASE_ADDR_V2_HI		0x354
++#define PARF_SLV_ADDR_SPACE_SIZE_V2		0x358
++#define PARF_SLV_ADDR_SPACE_SIZE_V2_HI		0x35c
++#define PARF_BLOCK_SLV_AXI_WR_BASE		0x360
++#define PARF_BLOCK_SLV_AXI_WR_BASE_HI		0x364
++#define PARF_BLOCK_SLV_AXI_WR_LIMIT		0x368
++#define PARF_BLOCK_SLV_AXI_WR_LIMIT_HI		0x36c
++#define PARF_BLOCK_SLV_AXI_RD_BASE		0x370
++#define PARF_BLOCK_SLV_AXI_RD_BASE_HI		0x374
++#define PARF_BLOCK_SLV_AXI_RD_LIMIT		0x378
++#define PARF_BLOCK_SLV_AXI_RD_LIMIT_HI		0x37c
++#define PARF_ECAM_BASE				0x380
++#define PARF_ECAM_BASE_HI			0x384
++#define PARF_494				0x494
++#define PARF_4A0				0x4a0
++#define PARF_ATU_BASE_ADDR			0x634
++#define PARF_ATU_BASE_ADDR_HI			0x638
++#define PARF_64C				0x64c
++#define PARF_650				0x650
++#define PARF_DEVICE_TYPE			0x1000
++#define PARF_DEVICE_TYPE_MASK			GENMASK(3, 0)
++#define PARF_DEVICE_TYPE_RC			0x4
++
++/* The size Windows gives the controller's address space: 2 TiB */
++#define PARF_SLV_ADDR_SPACE_SIZE_HI_VAL		0x200
++
++/* ELBI registers */
++#define ELBI_SYS_STTS				0x08
++#define ELBI_SYS_STTS_XMLH_LINK_UP		BIT(10)
++#define ELBI_CS2_ENABLE				0xa4
++
++/* Port logic and vendor registers in the DBI space */
++#define DBI_644					0x644
++#define DBI_TIMER_CTRL_MAX_FUNC_NUM		0x718
++#define DBI_TIMER_MOD_ACK_NAK			GENMASK(18, 14)
++#define DBI_SYMBOL_TIMER_FILTER_1		0x71c
++#define DBI_FILTER_MASK_1			GENMASK(31, 16)
++#define DBI_FILTER_MASK_1_VAL			0x0400
++#define DBI_FILTER_MASK_1_VAL_X1E80100		0x0404
++#define DBI_B4C					0xb4c
++#define DBI_B4C_FIELD				GENMASK(11, 8)
++#define DBI_B4C_VAL				4
++#define DBI_B90					0xb90
++
++/*
++ * Bus bandwidth, from the platform's firmware tables (the same for both
++ * controllers): 2 GB/s average and 4 GB/s peak towards memory, 75 MB/s peak
++ * for register access. The link speed the controller reports says nothing
++ * here, since the link is a USB4 tunnel.
++ */
++#define QCOM_USB4_PCIE_MEM_AVG_BW		MBps_to_icc(2000)
++#define QCOM_USB4_PCIE_MEM_PEAK_BW		MBps_to_icc(4000)
++#define QCOM_USB4_PCIE_CFG_PEAK_BW		MBps_to_icc(75)
++
++#define QCOM_USB4_PCIE_RESET_US			5000
++#define QCOM_USB4_PCIE_PRESENCE_US		5000
++#define QCOM_USB4_PCIE_PERST_US			1000
++#define QCOM_USB4_PCIE_PERST_SETTLE_MS		20
++#define QCOM_USB4_PCIE_LINK_TIMEOUT_US		150000
++#define QCOM_USB4_PCIE_LTSSM_L0			0x11
++
++/*
++ * Ack/Nak latency timer modifier by host router: router 0 (the earlier MCU
++ * layout) and router 1 (v2).
++ */
++static const u8 qcom_usb4_pcie_ack_nak_mod[] = { 0x1f, 0x04 };
++
++/*
++ * What differs on X1E80100, where the values are those that trained the link
++ * on a Surface Laptop 7: the Ack/Nak modifier is 4 on both routers and the
++ * filter mask differs, L1 stays refused as the controller comes out of
++ * reset. The slot's presence bit is not known to follow the tunnel there,
++ * so it is reported but not required.
++ */
++struct qcom_usb4_pcie_cfg {
++	bool x1e80100;
++};
++
++static const struct qcom_usb4_pcie_cfg qcom_usb4_pcie_glymur_cfg = { };
++static const struct qcom_usb4_pcie_cfg qcom_usb4_pcie_x1e80100_cfg = { .x1e80100 = true };
++
++struct qcom_usb4_pcie {
++	struct dw_pcie pci;
++	const struct qcom_usb4_pcie_cfg *cfg;
++	void __iomem *parf;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct reset_control *core_reset;
++	struct reset_control *pipe_reset;
++	struct reset_control *perst;
++	struct icc_path *icc_mem;
++	struct icc_path *icc_cpu;
++	u32 elbi_offset;
++	int global_irq;
++	u8 ack_nak_mod;
++	bool powered;
++	/* Serialises the outbound block between the interrupt and the rest. */
++	spinlock_t block_lock;
++	bool blocked;
++	struct qcom_usb4_pcie_lost *lost;
++};
++
++/*
++ * Gives the device up after its link is lost. It unbinds the driver, so it
++ * cannot be part of what the driver frees when it is unbound.
++ */
++struct qcom_usb4_pcie_lost {
++	struct work_struct work;
++	struct device *dev;
++};
++
++#define to_qcom_usb4_pcie(x)	container_of(x, struct qcom_usb4_pcie, pci)
++
++/*
++ * Keep accesses off a link that is down: with the whole of the controller's
++ * outbound address space blocked, an access to a device that has just been
++ * unplugged completes instead of faulting. The controller's own registers
++ * stay reachable.
++ */
++static void qcom_usb4_pcie_block_slave(struct qcom_usb4_pcie *pcie, bool block)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&pcie->block_lock, flags);
++	val = readl(pcie->parf + PARF_SYS_CTRL);
++	if (block) {
++		writel(0, pcie->parf + PARF_BLOCK_SLV_AXI_WR_BASE);
++		writel(0, pcie->parf + PARF_BLOCK_SLV_AXI_WR_BASE_HI);
++		writel(0, pcie->parf + PARF_BLOCK_SLV_AXI_RD_BASE);
++		writel(0, pcie->parf + PARF_BLOCK_SLV_AXI_RD_BASE_HI);
++		writel(U32_MAX, pcie->parf + PARF_BLOCK_SLV_AXI_WR_LIMIT);
++		writel(U32_MAX, pcie->parf + PARF_BLOCK_SLV_AXI_WR_LIMIT_HI);
++		writel(U32_MAX, pcie->parf + PARF_BLOCK_SLV_AXI_RD_LIMIT);
++		writel(U32_MAX, pcie->parf + PARF_BLOCK_SLV_AXI_RD_LIMIT_HI);
++		val |= PARF_ECAM_BLOCKER_EN;
++	} else {
++		val &= ~PARF_ECAM_BLOCKER_EN;
++	}
++	writel(val, pcie->parf + PARF_SYS_CTRL);
++	WRITE_ONCE(pcie->blocked, block);
++	spin_unlock_irqrestore(&pcie->block_lock, flags);
++}
++
++static void qcom_usb4_pcie_lost_work(struct work_struct *work)
++{
++	struct qcom_usb4_pcie_lost *lost =
++		container_of(work, struct qcom_usb4_pcie_lost, work);
++
++	/* Nothing to do if the router driver removed the device meanwhile. */
++	device_release_driver(lost->dev);
++	put_device(lost->dev);
++	kfree(lost);
++}
++
++/*
++ * The link is lost and only a new start of the controller trains it again:
++ * unbind, once and from a work item of its own. The router driver creates the
++ * device anew while the tunnel exists. Not while the system sleeps or wakes.
++ */
++static void qcom_usb4_pcie_give_up(struct qcom_usb4_pcie *pcie)
++{
++	struct qcom_usb4_pcie_lost *lost = xchg(&pcie->lost, NULL);
++
++	if (lost)
++		queue_work(system_freezable_wq, &lost->work);
++}
++
++static void qcom_usb4_pcie_free_lost(void *data)
++{
++	struct qcom_usb4_pcie *pcie = data;
++	struct qcom_usb4_pcie_lost *lost = xchg(&pcie->lost, NULL);
++
++	if (lost) {
++		put_device(lost->dev);
++		kfree(lost);
++	}
++}
++
++static int qcom_usb4_pcie_alloc_lost(struct qcom_usb4_pcie *pcie)
++{
++	struct device *dev = pcie->pci.dev;
++	struct qcom_usb4_pcie_lost *lost;
++
++	lost = kzalloc_obj(*lost);
++	if (!lost)
++		return -ENOMEM;
++	INIT_WORK(&lost->work, qcom_usb4_pcie_lost_work);
++	lost->dev = get_device(dev);
++	pcie->lost = lost;
++	return devm_add_action_or_reset(dev, qcom_usb4_pcie_free_lost, pcie);
++}
++
++/*
++ * The link went down: the tunnel is gone (the router driver then removes this
++ * device), or the device behind it dropped the link. Block the address space
++ * at once, so that an access to what was there completes instead of
++ * faulting; the root port's hot-plug handling removes the devices. Then give
++ * the device up, see above.
++ *
++ * Requested before the link is started and freed after the root bus is gone,
++ * so it covers enumeration and removal.
++ */
++static irqreturn_t qcom_usb4_pcie_global_irq(int irq, void *data)
++{
++	struct qcom_usb4_pcie *pcie = data;
++	u32 status = readl(pcie->parf + PARF_INT_ALL_STATUS);
++
++	writel(status, pcie->parf + PARF_INT_ALL_CLEAR);
++	if (!(status & PARF_INT_ALL_LINK_DOWN))
++		return status ? IRQ_HANDLED : IRQ_NONE;
++
++	qcom_usb4_pcie_block_slave(pcie, true);
++	qcom_usb4_pcie_give_up(pcie);
++	dev_dbg(pcie->pci.dev, "link down, address space blocked\n");
++	return IRQ_HANDLED;
++}
++
++static bool qcom_usb4_pcie_link_up(struct dw_pcie *pci)
++{
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++
++	if (!pcie->powered || READ_ONCE(pcie->blocked))
++		return false;
++	return readl(pci->elbi_base + ELBI_SYS_STTS) & ELBI_SYS_STTS_XMLH_LINK_UP;
++}
++
++static enum dw_pcie_ltssm qcom_usb4_pcie_get_ltssm(struct dw_pcie *pci)
++{
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++
++	return (enum dw_pcie_ltssm)FIELD_GET(PARF_LTSSM_STATE,
++					     readl(pcie->parf + PARF_LTSSM));
++}
++
++static void qcom_usb4_pcie_ltssm(struct qcom_usb4_pcie *pcie, bool enable)
++{
++	u32 val = readl(pcie->parf + PARF_LTSSM);
++
++	if (enable)
++		val |= PARF_LTSSM_EN;
++	else
++		val &= ~PARF_LTSSM_EN;
++	writel(val, pcie->parf + PARF_LTSSM);
++}
++
++static int qcom_usb4_pcie_start_link(struct dw_pcie *pci)
++{
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++	struct device *dev = pci->dev;
++	u16 exp = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
++	u32 val;
++	int ret;
++
++	/*
++	 * The router presents the tunnel as a card in the slot. Without one
++	 * there is nothing to reset or train.
++	 */
++	ret = read_poll_timeout(dw_pcie_readw_dbi, val, val & PCI_EXP_SLTSTA_PDS,
++				500, QCOM_USB4_PCIE_PRESENCE_US, false, pci,
++				exp + PCI_EXP_SLTSTA);
++	if (ret) {
++		dev_info(dev, "no tunnel present at the root port (slot status %#x)\n", val);
++		return -ENODEV;
++	}
++
++	/* PERST# through the router: assert, hold, release, let it settle. */
++	ret = reset_control_assert(pcie->perst);
++	if (ret)
++		return dev_err_probe(dev, ret, "PERST# assert\n");
++	usleep_range(QCOM_USB4_PCIE_PERST_US, QCOM_USB4_PCIE_PERST_US + 500);
++	ret = reset_control_deassert(pcie->perst);
++	if (ret)
++		return dev_err_probe(dev, ret, "PERST# release\n");
++	msleep(QCOM_USB4_PCIE_PERST_SETTLE_MS);
++
++	writel(0, pcie->parf + PARF_494);
++	writel(2, pcie->parf + PARF_494);
++	writel(0, pcie->parf + PARF_494);
++	writel(5, pcie->parf + PARF_494);
++	qcom_usb4_pcie_ltssm(pcie, true);
++
++	ret = readl_poll_timeout(pci->elbi_base + ELBI_SYS_STTS, val,
++				 val & ELBI_SYS_STTS_XMLH_LINK_UP, 1000,
++				 QCOM_USB4_PCIE_LINK_TIMEOUT_US);
++	writel(0, pcie->parf + PARF_494);
++	if (!ret)
++		ret = readl_poll_timeout(pcie->parf + PARF_LTSSM, val,
++					 FIELD_GET(PARF_LTSSM_STATE, val) ==
++					 QCOM_USB4_PCIE_LTSSM_L0, 1000,
++					 QCOM_USB4_PCIE_LINK_TIMEOUT_US);
++	if (ret)
++		dev_warn(dev, "tunnelled link did not train (LTSSM %#x)\n",
++			 readl(pcie->parf + PARF_LTSSM));
++	/*
++	 * Not an error: the core waits for the link itself, and a slot whose
++	 * link is not up yet is an empty hot-plug slot.
++	 */
++	return 0;
++}
++
++static void qcom_usb4_pcie_stop_link(struct dw_pcie *pci)
++{
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++
++	if (pcie->powered)
++		qcom_usb4_pcie_ltssm(pcie, false);
++}
++
++static const struct dw_pcie_ops qcom_usb4_pcie_dw_ops = {
++	.link_up = qcom_usb4_pcie_link_up,
++	.start_link = qcom_usb4_pcie_start_link,
++	.stop_link = qcom_usb4_pcie_stop_link,
++	.get_ltssm = qcom_usb4_pcie_get_ltssm,
++};
++
++/* Bus bandwidth and clocks; the power domain is the caller's matter. */
++static int qcom_usb4_pcie_clocks_on(struct qcom_usb4_pcie *pcie)
++{
++	int ret;
++
++	ret = icc_set_bw(pcie->icc_cpu, 0, QCOM_USB4_PCIE_CFG_PEAK_BW);
++	if (ret)
++		return ret;
++	ret = icc_set_bw(pcie->icc_mem, QCOM_USB4_PCIE_MEM_AVG_BW,
++			 QCOM_USB4_PCIE_MEM_PEAK_BW);
++	if (ret)
++		goto err_cpu;
++	ret = clk_bulk_prepare_enable(pcie->num_clks, pcie->clks);
++	if (ret)
++		goto err_mem;
++	pcie->powered = true;
++	return 0;
++
++err_mem:
++	icc_set_bw(pcie->icc_mem, 0, 0);
++err_cpu:
++	icc_set_bw(pcie->icc_cpu, 0, 0);
++	return ret;
++}
++
++static void qcom_usb4_pcie_clocks_off(struct qcom_usb4_pcie *pcie)
++{
++	pcie->powered = false;
++	clk_bulk_disable_unprepare(pcie->num_clks, pcie->clks);
++	icc_set_bw(pcie->icc_mem, 0, 0);
++	icc_set_bw(pcie->icc_cpu, 0, 0);
++}
++
++static int qcom_usb4_pcie_power_on(struct qcom_usb4_pcie *pcie)
++{
++	struct device *dev = pcie->pci.dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++	ret = qcom_usb4_pcie_clocks_on(pcie);
++	if (ret)
++		pm_runtime_put_sync(dev);
++	return ret;
++}
++
++static void qcom_usb4_pcie_power_off(struct qcom_usb4_pcie *pcie)
++{
++	if (!pcie->powered)
++		return;
++	qcom_usb4_pcie_clocks_off(pcie);
++	pm_runtime_put_sync(pcie->pci.dev);
++}
++
++/* Reset the controller with the router's side of the pipe held. */
++static int qcom_usb4_pcie_reset(struct qcom_usb4_pcie *pcie)
++{
++	struct device *dev = pcie->pci.dev;
++	u32 val;
++	int ret;
++
++	qcom_usb4_pcie_ltssm(pcie, false);
++
++	ret = reset_control_assert(pcie->pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "router pipe hold\n");
++	ret = reset_control_assert(pcie->core_reset);
++	if (ret) {
++		dev_err_probe(dev, ret, "core reset\n");
++		goto err_pipe;
++	}
++	usleep_range(QCOM_USB4_PCIE_RESET_US, QCOM_USB4_PCIE_RESET_US + 500);
++	ret = reset_control_deassert(pcie->core_reset);
++	if (ret) {
++		dev_err_probe(dev, ret, "core reset release\n");
++		goto err_pipe;
++	}
++	usleep_range(QCOM_USB4_PCIE_RESET_US, QCOM_USB4_PCIE_RESET_US + 500);
++
++	val = readl(pcie->parf + PARF_DEVICE_TYPE);
++	val &= ~PARF_DEVICE_TYPE_MASK;
++	writel(val | PARF_DEVICE_TYPE_RC, pcie->parf + PARF_DEVICE_TYPE);
++
++	ret = reset_control_deassert(pcie->pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "router pipe release\n");
++	return 0;
++
++err_pipe:
++	/* Leave the router's side as it was found; the caller powers off. */
++	reset_control_deassert(pcie->pipe_reset);
++	return ret;
++}
++
++static void qcom_usb4_pcie_dbi_update(struct dw_pcie *pci, u32 reg, u32 mask, u32 val)
++{
++	dw_pcie_writel_dbi(pci, reg, (dw_pcie_readl_dbi(pci, reg) & ~mask) | val);
++}
++
++static void qcom_usb4_pcie_configure(struct qcom_usb4_pcie *pcie)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	u16 exp;
++	u32 val;
++
++	/* Where the controller finds its own registers, in CPU addresses. */
++	writel(lower_32_bits(pci->dbi_phys_addr), pcie->parf + PARF_DBI_BASE_ADDR_V2);
++	writel(upper_32_bits(pci->dbi_phys_addr), pcie->parf + PARF_DBI_BASE_ADDR_V2_HI);
++	/* The ECAM window starts at the DBI base: bus 0 is aliased there. */
++	writel(lower_32_bits(pci->dbi_phys_addr), pcie->parf + PARF_ECAM_BASE);
++	writel(upper_32_bits(pci->dbi_phys_addr), pcie->parf + PARF_ECAM_BASE_HI);
++	val = readl(pcie->parf + PARF_SLV_DBI_ELBI);
++	val &= ~PARF_SLV_DBI_ELBI_OFFSET;
++	writel(val | FIELD_PREP(PARF_SLV_DBI_ELBI_OFFSET, pcie->elbi_offset),
++	       pcie->parf + PARF_SLV_DBI_ELBI);
++	writel(lower_32_bits(pci->atu_phys_addr), pcie->parf + PARF_ATU_BASE_ADDR);
++	writel(upper_32_bits(pci->atu_phys_addr), pcie->parf + PARF_ATU_BASE_ADDR_HI);
++	writel(U32_MAX, pcie->parf + PARF_64C);
++	writel(U32_MAX, pcie->parf + PARF_650);
++	writel(0, pcie->parf + PARF_SLV_ADDR_SPACE_SIZE_V2);
++	writel(PARF_SLV_ADDR_SPACE_SIZE_HI_VAL, pcie->parf + PARF_SLV_ADDR_SPACE_SIZE_V2_HI);
++
++	qcom_usb4_pcie_block_slave(pcie, false);
++
++	/* Allow L1 */
++	if (!pcie->cfg->x1e80100)
++		writel(readl(pcie->parf + PARF_PM_CTRL) & ~PARF_REQ_NOT_ENTR_L1,
++		       pcie->parf + PARF_PM_CTRL);
++
++	qcom_usb4_pcie_dbi_update(pci, DBI_644, BIT(0), 0);
++	qcom_usb4_pcie_dbi_update(pci, DBI_B90, BIT(8), BIT(8));
++	qcom_usb4_pcie_dbi_update(pci, DBI_B4C, DBI_B4C_FIELD,
++				  FIELD_PREP(DBI_B4C_FIELD, DBI_B4C_VAL));
++	qcom_usb4_pcie_dbi_update(pci, DBI_TIMER_CTRL_MAX_FUNC_NUM, DBI_TIMER_MOD_ACK_NAK,
++				  FIELD_PREP(DBI_TIMER_MOD_ACK_NAK, pcie->ack_nak_mod));
++	qcom_usb4_pcie_dbi_update(pci, DBI_SYMBOL_TIMER_FILTER_1, DBI_FILTER_MASK_1,
++				  FIELD_PREP(DBI_FILTER_MASK_1,
++					     pcie->cfg->x1e80100 ?
++					     DBI_FILTER_MASK_1_VAL_X1E80100 :
++					     DBI_FILTER_MASK_1_VAL));
++
++	/*
++	 * The root port is a slot whose card is the tunnel: hot-plug capable
++	 * and removable without notice, as Windows declares it. The controller
++	 * also announces an attention button, a power controller, a latch,
++	 * indicators and an interlock by default; a tunnel has none of them.
++	 */
++	exp = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
++	dw_pcie_dbi_ro_wr_en(pci);
++	val = dw_pcie_readl_dbi(pci, exp + PCI_EXP_SLTCAP);
++	val &= ~(PCI_EXP_SLTCAP_ABP | PCI_EXP_SLTCAP_PCP | PCI_EXP_SLTCAP_MRLSP |
++		 PCI_EXP_SLTCAP_AIP | PCI_EXP_SLTCAP_PIP | PCI_EXP_SLTCAP_EIP);
++	val |= PCI_EXP_SLTCAP_HPS | PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_NCCS;
++	dw_pcie_writel_dbi(pci, exp + PCI_EXP_SLTCAP, val);
++	val = dw_pcie_readw_dbi(pci, exp + PCI_EXP_FLAGS);
++	dw_pcie_writew_dbi(pci, exp + PCI_EXP_FLAGS, val | PCI_EXP_FLAGS_SLOT);
++	dw_pcie_dbi_ro_wr_dis(pci);
++
++	/* The root port has no memory of its own: size its BARs to nothing. */
++	writel(1, pci->elbi_base + ELBI_CS2_ENABLE);
++	dw_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_0, 0);
++	dw_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_1, 0);
++	writel(0, pci->elbi_base + ELBI_CS2_ENABLE);
++
++	/*
++	 * Also where this controller's interrupt is not known: the line is
++	 * then raised to nobody, and can be found at the interrupt controller.
++	 */
++	writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_MASK);
++	writel(readl(pcie->parf + PARF_4A0) & ~BIT(0), pcie->parf + PARF_4A0);
++}
++
++static const struct dw_pcie_host_ops qcom_usb4_pcie_host_ops_intx;
++
++static int qcom_usb4_pcie_host_init(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++	int ret;
++
++	/*
++	 * With INTx every port service below shares interrupt lines with the
++	 * root port's hotplug handler. That handler runs threaded, and when
++	 * it removed a port whose own service was on its line, freeing that
++	 * interrupt waited for the handler itself. This driver removes the
++	 * devices when the router stops, so hotplug is not needed for that.
++	 */
++	if (pp->ops == &qcom_usb4_pcie_host_ops_intx)
++		pp->bridge->native_pcie_hotplug = 0;
++
++	ret = qcom_usb4_pcie_power_on(pcie);
++	if (ret)
++		return ret;
++	ret = qcom_usb4_pcie_reset(pcie);
++	if (ret)
++		goto err_power;
++	/* The reset left every interrupt source masked. */
++	ret = pcie->global_irq > 0 ?
++	      request_irq(pcie->global_irq, qcom_usb4_pcie_global_irq, 0,
++			  dev_name(pci->dev), pcie) : 0;
++	if (ret) {
++		dev_err_probe(pci->dev, ret, "global interrupt\n");
++		goto err_power;
++	}
++	qcom_usb4_pcie_configure(pcie);
++	return 0;
++
++err_power:
++	qcom_usb4_pcie_power_off(pcie);
++	return ret;
++}
++
++/* Take the link down and keep everything off it. */
++static void qcom_usb4_pcie_quiesce(struct qcom_usb4_pcie *pcie)
++{
++	qcom_usb4_pcie_block_slave(pcie, true);
++	qcom_usb4_pcie_ltssm(pcie, false);
++	/* A tunnel that is already gone does not acknowledge; that is fine. */
++	reset_control_assert(pcie->perst);
++}
++
++static void qcom_usb4_pcie_host_deinit(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct qcom_usb4_pcie *pcie = to_qcom_usb4_pcie(pci);
++
++	if (!pcie->powered)
++		return;
++	/* The root bus is gone; the handler reads the controller. */
++	writel(0, pcie->parf + PARF_INT_ALL_MASK);
++	if (pcie->global_irq > 0)
++		free_irq(pcie->global_irq, pcie);
++	qcom_usb4_pcie_quiesce(pcie);
++	qcom_usb4_pcie_power_off(pcie);
++}
++
++static void qcom_usb4_pcie_host_post_init(struct dw_pcie_rp *pp)
++{
++	/*
++	 * The tunnelled link is taken down for system sleep and trained
++	 * again afterwards, so a device behind it must not count on keeping
++	 * its state.
++	 */
++	pp->bridge->broken_l1ss_resume = true;
++}
++
++static const struct dw_pcie_host_ops qcom_usb4_pcie_host_ops = {
++	.init = qcom_usb4_pcie_host_init,
++	.deinit = qcom_usb4_pcie_host_deinit,
++	.post_init = qcom_usb4_pcie_host_post_init,
++};
++
++/*
++ * A controller whose node names no MSI interrupt and no MSI parent: without
++ * this the DesignWare core insists on its own MSI controller and fails for
++ * want of an interrupt. With it there is no MSI domain and the devices below
++ * fall back to INTx.
++ */
++static int qcom_usb4_pcie_no_msi(struct dw_pcie_rp *pp)
++{
++	return 0;
++}
++
++static const struct dw_pcie_host_ops qcom_usb4_pcie_host_ops_intx = {
++	.init = qcom_usb4_pcie_host_init,
++	.deinit = qcom_usb4_pcie_host_deinit,
++	.post_init = qcom_usb4_pcie_host_post_init,
++	.msi_init = qcom_usb4_pcie_no_msi,
++};
++
++static void qcom_usb4_pcie_remove(struct platform_device *pdev)
++{
++	struct qcom_usb4_pcie *pcie = platform_get_drvdata(pdev);
++	struct pci_bus *bus = pcie->pci.pp.bridge->bus;
++	struct pci_dev *port = pci_get_slot(bus, 0);
++
++	/* Taking the link down below is not a link that was lost. */
++	qcom_usb4_pcie_free_lost(pcie);
++
++	/*
++	 * The root port's hot-plug handling removes the devices of a link
++	 * that went down, under the rescan lock and from the port's interrupt
++	 * thread. The removal of the root bus below takes that lock and then
++	 * waits for that thread when it unbinds the port. Unbind the port
++	 * first, so its thread has finished before the lock is taken.
++	 */
++	if (port) {
++		device_release_driver(&port->dev);
++		pci_dev_put(port);
++	}
++	/* An unplug or a tunnel taken down: nothing below answers any more. */
++	if (!qcom_usb4_pcie_link_up(&pcie->pci))
++		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
++	dw_pcie_host_deinit(&pcie->pci.pp);
++}
++
++/* Hamoa router 0, PCI segment 0. Check the entire RID window. */
++static bool nm14_pcie_route(struct device_node *rc)
++{
++	struct device_node *port, *smmu, *router;
++	struct platform_device *pdev;
++	u32 map[4], msi[4];
++	bool ok = false;
++
++	if (!rc || !of_device_is_available(rc) ||
++	    of_property_count_u32_elems(rc, "iommu-map") != 4 ||
++	    of_property_read_u32_array(rc, "iommu-map", map, 4) ||
++	    map[0] || map[2] || map[3] != 0x10000 ||
++	    of_property_present(rc, "iommu-map-mask") ||
++	    of_property_read_u32_array(rc, "msi-map", msi, 4) ||
++	    msi[0] || msi[2] != 0x80000 || msi[3] != 0x10000)
++		return false;
++
++	port = of_get_child_by_name(rc, "pcie");
++	if (!port)
++		return false;
++	router = of_parse_phandle(port, "usb4-host-interface", 0);
++	smmu = of_find_node_by_phandle(map[1]);
++	if (of_device_is_available(port) && of_property_read_bool(port, "external-facing") &&
++	    router && router == rc->parent && smmu && of_device_is_available(smmu) &&
++	    of_device_is_compatible(smmu, "arm,smmu-v3")) {
++		pdev = of_find_device_by_node(smmu);
++		if (pdev) {
++			ok = device_is_bound(&pdev->dev);
++			put_device(&pdev->dev);
++		}
++	}
++	of_node_put(router);
++	of_node_put(smmu);
++	of_node_put(port);
++	return ok;
++}
++
++static int qcom_usb4_pcie_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *dbi, *elbi, *atu;
++	struct qcom_usb4_pcie *pcie;
++	struct dw_pcie *pci;
++	u32 router;
++	int ret;
++
++	if (of_machine_is_compatible("medion,sprchrgd14s1") &&
++	    !nm14_pcie_route(dev->of_node))
++		return dev_err_probe(dev, -EPERM, "NM14 PCIe route not verified\n");
++
++	pcie = devm_kzalloc(dev, sizeof(*pcie), GFP_KERNEL);
++	if (!pcie)
++		return -ENOMEM;
++	pci = &pcie->pci;
++	pci->dev = dev;
++	pci->ops = &qcom_usb4_pcie_dw_ops;
++	if (of_property_present(dev->of_node, "msi-map") ||
++	    of_property_present(dev->of_node, "msi-parent") ||
++	    of_property_match_string(dev->of_node, "interrupt-names", "msi0") >= 0 ||
++	    of_property_match_string(dev->of_node, "interrupt-names", "msi") >= 0) {
++		pci->pp.ops = &qcom_usb4_pcie_host_ops;
++	} else {
++		pci->pp.ops = &qcom_usb4_pcie_host_ops_intx;
++	}
++	spin_lock_init(&pcie->block_lock);
++	platform_set_drvdata(pdev, pcie);
++
++	pcie->cfg = of_device_get_match_data(dev);
++	if (!pcie->cfg)
++		return -ENODEV;
++
++	/* The node is a child of its USB4 host router. */
++	if (!pcie->cfg->x1e80100)
++		if (!dev->parent || !dev->parent->of_node ||
++		    of_property_read_u32(dev->parent->of_node, "qcom,router-index", &router) ||
++		    router >= ARRAY_SIZE(qcom_usb4_pcie_ack_nak_mod))
++			return dev_err_probe(dev, -EINVAL, "no USB4 host router above\n");
++	pcie->ack_nak_mod = pcie->cfg->x1e80100 ? 0x04 : qcom_usb4_pcie_ack_nak_mod[router];
++
++	pcie->parf = devm_platform_ioremap_resource_byname(pdev, "parf");
++	if (IS_ERR(pcie->parf))
++		return PTR_ERR(pcie->parf);
++	dbi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi");
++	elbi = platform_get_resource_byname(pdev, IORESOURCE_MEM, "elbi");
++	atu = platform_get_resource_byname(pdev, IORESOURCE_MEM, "atu");
++	if (!dbi || !elbi || !atu || elbi->start < dbi->start ||
++	    elbi->start - dbi->start > FIELD_MAX(PARF_SLV_DBI_ELBI_OFFSET))
++		return dev_err_probe(dev, -EINVAL, "dbi, elbi and atu regions\n");
++	pcie->elbi_offset = elbi->start - dbi->start;
++
++	/*
++	 * The "config" window starts at the DBI base and covers these
++	 * registers, and is claimed as a whole for ECAM below. Map them here
++	 * without reserving them, so that dw_pcie_get_resources() finds them
++	 * already mapped instead of trying to take them out of a range that
++	 * is already reserved.
++	 */
++	pci->dbi_base = devm_pci_remap_cfgspace(dev, dbi->start,
++						resource_size(dbi));
++	pci->dbi_phys_addr = dbi->start;
++	pci->elbi_base = devm_ioremap(dev, elbi->start, resource_size(elbi));
++	pci->atu_base = devm_ioremap(dev, atu->start, resource_size(atu));
++	pci->atu_phys_addr = atu->start;
++	pci->atu_size = resource_size(atu);
++	if (!pci->dbi_base || !pci->elbi_base || !pci->atu_base)
++		return -ENOMEM;
++
++	pcie->num_clks = devm_clk_bulk_get_all(dev, &pcie->clks);
++	if (pcie->num_clks < 0)
++		return dev_err_probe(dev, pcie->num_clks, "clocks\n");
++	pcie->core_reset = devm_reset_control_get_exclusive(dev, "pci");
++	if (IS_ERR(pcie->core_reset))
++		return dev_err_probe(dev, PTR_ERR(pcie->core_reset), "core reset\n");
++	pcie->pipe_reset = devm_reset_control_get_exclusive(dev, "pipe");
++	if (IS_ERR(pcie->pipe_reset))
++		return dev_err_probe(dev, PTR_ERR(pcie->pipe_reset), "router pipe hold\n");
++	pcie->perst = devm_reset_control_get_exclusive(dev, "perst");
++	if (IS_ERR(pcie->perst))
++		return dev_err_probe(dev, PTR_ERR(pcie->perst), "router PERST#\n");
++	pcie->icc_mem = devm_of_icc_get(dev, "pcie-mem");
++	if (IS_ERR(pcie->icc_mem))
++		return dev_err_probe(dev, PTR_ERR(pcie->icc_mem), "pcie-mem interconnect\n");
++	pcie->icc_cpu = devm_of_icc_get(dev, "cpu-pcie");
++	if (IS_ERR(pcie->icc_cpu))
++		return dev_err_probe(dev, PTR_ERR(pcie->icc_cpu), "cpu-pcie interconnect\n");
++
++	/*
++	 * The link-down interrupt of the second X1E80100 controller is not
++	 * known. Without it a lost link is noticed only when the tunnel goes.
++	 */
++	if (pcie->cfg->x1e80100) {
++		pcie->global_irq = platform_get_irq_byname_optional(pdev, "global");
++		if (pcie->global_irq == -ENXIO)
++			pcie->global_irq = 0;
++	} else {
++		pcie->global_irq = platform_get_irq_byname(pdev, "global");
++	}
++	if (pcie->global_irq < 0)
++		return pcie->global_irq;
++
++	ret = qcom_usb4_pcie_alloc_lost(pcie);
++	if (ret)
++		return ret;
++
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	ret = dw_pcie_host_init(&pci->pp);
++	/* No tunnel at the root port (yet, or any more) is not a failure. */
++	if (ret == -ENODEV)
++		return ret;
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot start the tunnelled root complex\n");
++
++	return 0;
++}
++
++/*
++ * System suspend, with a router that is kept across it. This device is a
++ * child of the router: it is suspended before the router is halted, with the
++ * devices below already saved and powered down by the PCI core, and resumed
++ * after the router has restored the tunnel, before the PCI core restores
++ * them. The link does not survive the router's halt, so it is taken down
++ * here and the controller is started again as at probe.
++ *
++ * The interrupt stays requested; the PM core keeps it disabled across the
++ * noirq phase.
++ */
++static int qcom_usb4_pcie_suspend_noirq(struct device *dev)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(dev);
++
++	if (!pcie->powered)
++		return 0;
++	writel(0, pcie->parf + PARF_INT_ALL_MASK);
++	qcom_usb4_pcie_quiesce(pcie);
++	qcom_usb4_pcie_clocks_off(pcie);
++	return 0;
++}
++
++static int qcom_usb4_pcie_resume_noirq(struct device *dev)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(dev);
++	struct dw_pcie *pci = &pcie->pci;
++	struct pci_dev *port;
++	int ret;
++
++	/*
++	 * The root port's registers are read and written from here on, so
++	 * the clocks come back whatever happens to the link.
++	 */
++	ret = qcom_usb4_pcie_clocks_on(pcie);
++	if (ret)
++		return ret;
++	ret = qcom_usb4_pcie_reset(pcie);
++	if (ret)
++		goto err_block;
++	qcom_usb4_pcie_configure(pcie);
++	ret = dw_pcie_setup_rc(&pci->pp);
++	if (ret)
++		goto err_block;
++	ret = qcom_usb4_pcie_start_link(pci);
++	if (!ret)
++		ret = dw_pcie_wait_for_link(pci);
++	if (ret)
++		goto err_block;
++
++	/* What is below was reset with the link: give it the time it may take. */
++	port = pci_get_slot(pci->pp.bridge->bus, 0);
++	if (port) {
++		pci_bridge_wait_for_secondary_bus(port, "resume");
++		pci_dev_put(port);
++	}
++	return 0;
++
++err_block:
++	/*
++	 * The router did not come back, or the tunnel is gone (an unplug
++	 * during sleep), or the link did not train. Nothing below answers:
++	 * accesses to it complete without reaching the link. Give the device
++	 * up once the system is awake; the router's driver removes it, and
++	 * creates a new one if the tunnel is still there.
++	 */
++	if (ret == -ENODEV)
++		dev_dbg(dev, "tunnel gone after sleep\n");
++	else
++		dev_info(dev, "tunnelled link not restored after sleep (%d)\n", ret);
++	qcom_usb4_pcie_block_slave(pcie, true);
++	qcom_usb4_pcie_give_up(pcie);
++	return 0;
++}
++
++static const struct dev_pm_ops qcom_usb4_pcie_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_usb4_pcie_suspend_noirq,
++				  qcom_usb4_pcie_resume_noirq)
++};
++
++static const struct of_device_id qcom_usb4_pcie_of_match[] = {
++	{ .compatible = "qcom,glymur-pcie-usb4", .data = &qcom_usb4_pcie_glymur_cfg },
++	{ .compatible = "qcom,x1e80100-pcie-usb4", .data = &qcom_usb4_pcie_x1e80100_cfg },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_usb4_pcie_of_match);
++
++static struct platform_driver qcom_usb4_pcie_driver = {
++	.probe = qcom_usb4_pcie_probe,
++	.remove = qcom_usb4_pcie_remove,
++	.driver = {
++		.name = "qcom-pcie-usb4",
++		.of_match_table = qcom_usb4_pcie_of_match,
++		.pm = pm_sleep_ptr(&qcom_usb4_pcie_pm_ops),
++		/* Bound and unbound by the USB4 host router driver only. */
++		.suppress_bind_attrs = true,
++	},
++};
++
++/*
++ * A hot reset takes the link down like any other loss of it, and the link
++ * does not come back by itself (see the top of the file): the bus below the
++ * root port cannot be reset on its own.
++ */
++static void qcom_usb4_pcie_no_bus_reset(struct pci_dev *dev)
++{
++	struct device *host = pci_find_host_bridge(dev->bus)->dev.parent;
++
++	if (pci_is_root_bus(dev->bus) && host &&
++	    host->driver == &qcom_usb4_pcie_driver.driver)
++		dev->dev_flags |= PCI_DEV_FLAGS_NO_BUS_RESET;
++}
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_QCOM, PCI_ANY_ID, qcom_usb4_pcie_no_bus_reset);
++
++builtin_platform_driver(qcom_usb4_pcie_driver);
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1527,6 +1527,14 @@
+ 
+ 	pp->bridge->reset_root_port = qcom_pcie_reset_root_port;
+ 
++	/*
++	 * PARF_INT_ALL_MASK is lost when the controller powers down.
++	 * Probe requests the global IRQ after the first host init.
++	 */
++	if (pcie->global_irq)
++		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
++			       pcie->parf + PARF_INT_ALL_MASK);
++
+ 	return 0;
+ 
+ err_assert_reset:
+@@ -1907,14 +1915,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * Re-enable global IRQ events as the PARF_INT_ALL_MASK register is
+-	 * non-sticky.
+-	 */
+-	if (pcie->global_irq)
+-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+-				pcie->parf + PARF_INT_ALL_MASK);
+-
+ 	qcom_pcie_start_link(pci);
+ 
+ 	ret = dw_pcie_wait_for_link(pci);
+diff --git a/drivers/pci/pci-driver.c b/drivers/pci/pci-driver.c
+--- a/drivers/pci/pci-driver.c
++++ b/drivers/pci/pci-driver.c
+@@ -502,12 +502,50 @@
+ }
+ #endif
+ 
++/* Check each tunnel endpoint after DMA configuration, before binding. */
++static bool nm14_pci_dma_ok(struct pci_dev *pdev)
++{
++	struct device *host;
++	struct iommu_fwspec *spec;
++	struct iommu_domain *domain;
++	struct device_node *smmu;
++	u32 phandle;
++	bool ok;
++
++	if (!of_machine_is_compatible("medion,sprchrgd14s1"))
++		return true;
++	host = pci_find_host_bridge(pdev->bus)->dev.parent;
++	if (!host || !of_device_is_compatible(host->of_node, "qcom,x1e80100-pcie-usb4"))
++		return true;
++	if (pci_is_pcie(pdev) && pdev->hdr_type == PCI_HEADER_TYPE_BRIDGE &&
++	    (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT ||
++	     pci_pcie_type(pdev) == PCI_EXP_TYPE_UPSTREAM ||
++	     pci_pcie_type(pdev) == PCI_EXP_TYPE_DOWNSTREAM))
++		return true;
++
++	domain = iommu_get_domain_for_dev(&pdev->dev);
++	spec = dev_iommu_fwspec_get(&pdev->dev);
++	if (!pdev->untrusted || !domain || domain->type != IOMMU_DOMAIN_DMA ||
++	    !spec || !spec->num_ids ||
++	    of_property_read_u32_index(host->of_node, "iommu-map", 1, &phandle))
++		return false;
++	smmu = of_find_node_by_phandle(phandle);
++	ok = smmu && spec->iommu_fwnode == of_fwnode_handle(smmu);
++	of_node_put(smmu);
++	return ok;
++}
++
+ static int pci_device_probe(struct device *dev)
+ {
+ 	int error;
+ 	struct pci_dev *pci_dev = to_pci_dev(dev);
+ 	struct pci_driver *drv = to_pci_driver(dev->driver);
+ 
++	if (!nm14_pci_dma_ok(pci_dev)) {
++		pci_clear_master(pci_dev);
++		return dev_err_probe(dev, -EPERM, "NM14 tunnel endpoint without strict DMA mapping\n");
++	}
++
+ 	if (!pci_device_can_probe(pci_dev))
+ 		return -ENODEV;
+ 
+diff --git a/drivers/thunderbolt/Kconfig b/drivers/thunderbolt/Kconfig
+--- a/drivers/thunderbolt/Kconfig
++++ b/drivers/thunderbolt/Kconfig
+@@ -64,6 +64,19 @@
+ 	  To compile this driver a module, choose M here. The module will be
+ 	  called thunderbolt_dma_test.
+ 
++config USB4_QCOM
++	tristate "Qualcomm USB4/Thunderbolt Support"
++	depends on USB4 && TYPEC && QCOM_SMEM
++	depends on OF
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on COMMON_CLK && PM
++	help
++	  Say Y here to add support for the USB4 and Thunderbolt host
++	  routers found on Qualcomm SoCs.
++
++	  To compile the driver as a module, choose M here. The module
++	  will be called thunderbolt_qcom.
++
+ config USB4_STREAM
+ 	tristate "Stream data over Thunderbolt/USB4 cable"
+ 	depends on USB4_CONFIGFS
+diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
+--- a/drivers/thunderbolt/Makefile
++++ b/drivers/thunderbolt/Makefile
+@@ -11,6 +11,9 @@
+ thunderbolt-${CONFIG_USB4_KUNIT_TEST} += test.o
+ CFLAGS_test.o += $(DISABLE_STRUCTLEAK_PLUGIN)
+ 
++thunderbolt_qcom-objs := qcom.o
++obj-${CONFIG_USB4_QCOM} += thunderbolt_qcom.o
++
+ thunderbolt_dma_test-${CONFIG_USB4_DMA_TEST} += dma_test.o
+ obj-$(CONFIG_USB4_DMA_TEST) += thunderbolt_dma_test.o
+ 
+diff --git a/drivers/thunderbolt/ctl.c b/drivers/thunderbolt/ctl.c
+--- a/drivers/thunderbolt/ctl.c
++++ b/drivers/thunderbolt/ctl.c
+@@ -14,11 +14,13 @@
+ #include <linux/workqueue.h>
+ 
+ #include "ctl.h"
++#include "nhi.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include "trace.h"
+ 
+ #define TB_CTL_RX_PKG_COUNT	10
++#define NM14_CTL_RING_SIZE	16
+ #define TB_CTL_RETRIES		4
+ 
+ /**
+@@ -42,7 +44,7 @@
+ 	struct tb_ring *rx;
+ 
+ 	struct dma_pool *frame_pool;
+-	struct ctl_pkg *rx_packets[TB_CTL_RX_PKG_COUNT];
++	struct ctl_pkg *rx_packets[NM14_CTL_RING_SIZE];
+ 	struct mutex request_queue_lock;
+ 	struct list_head request_queue;
+ 	bool running;
+@@ -654,6 +656,7 @@
+ {
+ 	int i;
+ 	struct tb_ctl *ctl = kzalloc_obj(*ctl);
++	int count = nhi->nm14.enabled ? NM14_CTL_RING_SIZE : TB_CTL_RX_PKG_COUNT;
+ 	if (!ctl)
+ 		return NULL;
+ 
+@@ -670,16 +673,16 @@
+ 	if (!ctl->frame_pool)
+ 		goto err;
+ 
+-	ctl->tx = tb_ring_alloc_tx(nhi, 0, 10, RING_FLAG_NO_SUSPEND);
++	ctl->tx = tb_ring_alloc_tx(nhi, 0, count, RING_FLAG_NO_SUSPEND);
+ 	if (!ctl->tx)
+ 		goto err;
+ 
+-	ctl->rx = tb_ring_alloc_rx(nhi, 0, 10, RING_FLAG_NO_SUSPEND, 0, 0xffff,
++	ctl->rx = tb_ring_alloc_rx(nhi, 0, count, RING_FLAG_NO_SUSPEND, 0, 0xffff,
+ 				   0xffff, NULL, NULL);
+ 	if (!ctl->rx)
+ 		goto err;
+ 
+-	for (i = 0; i < TB_CTL_RX_PKG_COUNT; i++) {
++	for (i = 0; i < count; i++) {
+ 		ctl->rx_packets[i] = tb_ctl_pkg_alloc(ctl);
+ 		if (!ctl->rx_packets[i])
+ 			goto err;
+@@ -714,7 +717,7 @@
+ 		tb_ring_free(ctl->tx);
+ 
+ 	/* free RX packets */
+-	for (i = 0; i < TB_CTL_RX_PKG_COUNT; i++)
++	for (i = 0; i < ARRAY_SIZE(ctl->rx_packets); i++)
+ 		tb_ctl_pkg_free(ctl->rx_packets[i]);
+ 
+ 
+@@ -731,9 +734,21 @@
+ 	int i;
+ 	tb_ctl_dbg(ctl, "control channel starting...\n");
+ 	tb_ring_start(ctl->tx); /* is used to ack hotplug packets, start first */
+-	tb_ring_start(ctl->rx);
+-	for (i = 0; i < TB_CTL_RX_PKG_COUNT; i++)
+-		tb_ctl_rx_submit(ctl->rx_packets[i]);
++	if (ctl->nhi->nm14.enabled) {
++		struct ring_frame *frames[NM14_CTL_RING_SIZE];
++
++		for (i = 0; i < ARRAY_SIZE(frames); i++)
++			frames[i] = &ctl->rx_packets[i]->frame;
++		nhi_start_control_rx(ctl->rx, frames, ARRAY_SIZE(frames));
++	} else {
++		tb_ring_start(ctl->rx);
++		for (i = 0; i < TB_CTL_RX_PKG_COUNT; i++)
++			tb_ctl_rx_submit(ctl->rx_packets[i]);
++	}
++
++	if (ctl->nhi->nm14.enabled && !READ_ONCE(ctl->nhi->nm14.primed_ns)) {
++		WRITE_ONCE(ctl->nhi->nm14.primed_ns, ktime_get_ns());
++	}
+ 
+ 	ctl->running = true;
+ }
+diff --git a/drivers/thunderbolt/domain.c b/drivers/thunderbolt/domain.c
+--- a/drivers/thunderbolt/domain.c
++++ b/drivers/thunderbolt/domain.c
+@@ -514,6 +514,7 @@
+ 
+ 	device_unregister(&tb->dev);
+ }
++EXPORT_SYMBOL_GPL(tb_domain_remove);
+ 
+ /**
+  * tb_domain_suspend_noirq() - Suspend a domain
+@@ -612,6 +613,7 @@
+ 	tb_ctl_stop(tb->ctl);
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(tb_domain_runtime_suspend);
+ 
+ int tb_domain_runtime_resume(struct tb *tb)
+ {
+@@ -623,6 +625,7 @@
+ 	}
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(tb_domain_runtime_resume);
+ 
+ /**
+  * tb_domain_disapprove_switch() - Disapprove switch
+diff --git a/drivers/thunderbolt/eeprom.c b/drivers/thunderbolt/eeprom.c
+--- a/drivers/thunderbolt/eeprom.c
++++ b/drivers/thunderbolt/eeprom.c
+@@ -197,23 +197,6 @@
+ 	return tb_eeprom_active(sw, false);
+ }
+ 
+-static u8 tb_crc8(u8 *data, int len)
+-{
+-	int i, j;
+-	u8 val = 0xff;
+-	for (i = 0; i < len; i++) {
+-		val ^= data[i];
+-		for (j = 0; j < 8; j++)
+-			val = (val << 1) ^ ((val & 0x80) ? 7 : 0);
+-	}
+-	return val;
+-}
+-
+-static u32 tb_crc32(void *data, size_t len)
+-{
+-	return ~crc32c(~0, data, len);
+-}
+-
+ #define TB_DROM_DATA_START		13
+ #define TB_DROM_HEADER_SIZE		22
+ #define USB4_DROM_HEADER_SIZE		16
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/pm_runtime.h>
++#include <linux/of.h>
+ #include <linux/slab.h>
+ #include <linux/errno.h>
+ #include <linux/dma-mapping.h>
+@@ -261,8 +262,12 @@
+ 		 */
+ 		if (ring->is_tx)
+ 			ring_iowrite_prod(ring, ring->head);
+-		else
++		else {
+ 			ring_iowrite_cons(ring, ring->head);
++			if (ring->nhi->nm14.enabled && !ring->hop &&
++			    !READ_ONCE(ring->nhi->nm14.post_ns))
++				WRITE_ONCE(ring->nhi->nm14.post_ns, ktime_get_ns());
++		}
+ 	}
+ 	ring->notify_pending = false;
+ }
+@@ -311,6 +316,41 @@
+ }
+ 
+ /*
++ * ring_harvest() - collect completed frames
++ * @ring: Ring to collect the frames from
++ * @done: List to move the completed frames to
++ *
++ * Moves all completed frames from the ring buffer to @done and writes new
++ * frames to the ring buffer.
++ *
++ * ring->lock is held.
++ */
++static void ring_harvest(struct tb_ring *ring, struct list_head *done)
++{
++	struct ring_frame *frame;
++
++	lockdep_assert_held(&ring->lock);
++
++	while (!ring_empty(ring)) {
++		if (!(ring->descriptors[ring->tail].flags
++				& RING_DESC_COMPLETED))
++			break;
++		frame = list_first_entry(&ring->in_flight, typeof(*frame),
++					 list);
++		list_move_tail(&frame->list, done);
++		if (!ring->is_tx) {
++			frame->size = ring->descriptors[ring->tail].length;
++			frame->eof = ring->descriptors[ring->tail].eof;
++			frame->sof = ring->descriptors[ring->tail].sof;
++			frame->flags = ring->descriptors[ring->tail].flags;
++		}
++		frame->ring = ring;
++		ring->tail = (ring->tail + 1) % ring->size;
++	}
++	ring_write_descriptors(ring, true);
++}
++
++/*
+  * ring_work() - progress completed frames
+  *
+  * If the ring is shutting down then all frames are marked as canceled and
+@@ -337,22 +377,7 @@
+ 		goto invoke_callback;
+ 	}
+ 
+-	while (!ring_empty(ring)) {
+-		if (!(ring->descriptors[ring->tail].flags
+-				& RING_DESC_COMPLETED))
+-			break;
+-		frame = list_first_entry(&ring->in_flight, typeof(*frame),
+-					 list);
+-		list_move_tail(&frame->list, &done);
+-		if (!ring->is_tx) {
+-			frame->size = ring->descriptors[ring->tail].length;
+-			frame->eof = ring->descriptors[ring->tail].eof;
+-			frame->sof = ring->descriptors[ring->tail].sof;
+-			frame->flags = ring->descriptors[ring->tail].flags;
+-		}
+-		ring->tail = (ring->tail + 1) % ring->size;
+-	}
+-	ring_write_descriptors(ring, true);
++	ring_harvest(ring, &done);
+ 
+ invoke_callback:
+ 	/* allow callbacks to schedule new work */
+@@ -371,6 +396,35 @@
+ 	wake_up(&ring->wait);
+ }
+ 
++/*
++ * ring_process_completions() - invoke the callbacks of completed frames
++ * @done: Frames collected by ring_harvest(), possibly from several rings
++ *
++ * The frames of each ring are contiguous in @done. Like ring_work(), wake
++ * up the waiters of a ring once the callbacks of all its frames have run.
++ */
++static void ring_process_completions(struct list_head *done)
++{
++	struct ring_frame *frame;
++	struct tb_ring *ring;
++
++	while (!list_empty(done)) {
++		frame = list_first_entry(done, typeof(*frame), list);
++		ring = frame->ring;
++		/*
++		 * The callback may reenqueue or delete frame.
++		 * Do not hold on to it.
++		 */
++		list_del_init(&frame->list);
++		if (frame->callback)
++			frame->callback(ring, frame, false);
++
++		if (list_empty(done) ||
++		    list_first_entry(done, typeof(*frame), list)->ring != ring)
++			wake_up(&ring->wait);
++	}
++}
++
+ int __tb_ring_enqueue(struct tb_ring *ring, struct ring_frame *frame, bool more)
+ {
+ 	unsigned long flags;
+@@ -736,13 +790,8 @@
+ }
+ EXPORT_SYMBOL_GPL(tb_ring_alloc_rx);
+ 
+-/**
+- * tb_ring_start() - enable a ring
+- * @ring: Ring to start
+- *
+- * Must not be invoked in parallel with tb_ring_stop().
+- */
+-void tb_ring_start(struct tb_ring *ring)
++static void start_ring(struct tb_ring *ring, struct ring_frame **frames,
++		       unsigned int count)
+ {
+ 	u16 frame_size;
+ 	u32 flags;
+@@ -777,7 +826,40 @@
+ 
+ 		ring_iowrite32desc(ring, (frame_size << 16) | ring->size, 12);
+ 		ring_iowrite32options(ring, sof_eof_mask, 4);
++
++		/*
++		 * NM14 control RX: build the coherent descriptors with the
++		 * ring still invalid. Leave one entry empty for wrap detection.
++		 * Issue the consumer doorbell immediately after VALID, before
++		 * interrupt setup. Keep the extra buffer on the normal queue.
++		 */
++		if (frames) {
++			unsigned int i;
++
++			for (i = 0; i < count; i++)
++				list_add_tail(&frames[i]->list, &ring->queue);
++			ring_write_descriptors(ring, false);
++			dma_wmb();
++		}
+ 		ring_iowrite32options(ring, flags, 0);
++		if (frames)
++			__ring_notify(ring);
++
++		/*
++		 * Clear any stale ring-notify / RX-overflow status bit latched
++		 * by router firmware init while the ring was still !VALID.
++		 */
++		if (!ring->is_tx && !(ring->nhi->quirks & QUIRK_AUTO_CLEAR_INT)) {
++			int rx_bit = ring_interrupt_index(ring);
++			int ovf_bit = 2 * ring->nhi->hop_count + ring->hop;
++
++			iowrite32(BIT(rx_bit % 32),
++				  ring->nhi->iobase + REG_RING_INT_CLEAR +
++				  4 * (rx_bit / 32));
++			iowrite32(BIT(ovf_bit % 32),
++				  ring->nhi->iobase + REG_RING_INT_CLEAR +
++				  4 * (ovf_bit / 32));
++		}
+ 	}
+ 
+ 	/*
+@@ -807,18 +889,59 @@
+ 	if (!(ring->flags & RING_FLAG_NO_INTERRUPT))
+ 		ring_interrupt_active(ring, true);
+ 	ring->running = true;
++	if (ring->nhi->nm14.enabled && !ring->hop) {
++		u64 *t = ring->is_tx ? &ring->nhi->nm14.tx_ns : &ring->nhi->nm14.rx_ns;
++
++		if (!READ_ONCE(*t))
++			WRITE_ONCE(*t, ktime_get_ns());
++	}
+ err:
+ 	spin_unlock(&ring->lock);
+ 	spin_unlock_irq(&ring->nhi->lock);
+ }
++
++/**
++ * tb_ring_start() - enable a ring
++ * @ring: Ring to start
++ *
++ * Must not be invoked in parallel with tb_ring_stop().
++ */
++void tb_ring_start(struct tb_ring *ring)
++{
++	start_ring(ring, NULL, 0);
++}
+ EXPORT_SYMBOL_GPL(tb_ring_start);
+ 
++void nhi_start_control_rx(struct tb_ring *ring, struct ring_frame **frames,
++			  unsigned int count)
++{
++	static_assert(sizeof(struct ring_desc) == 16);
++	if (WARN_ON_ONCE(ring->is_tx || ring->hop || count != ring->size ||
++			 count * sizeof(struct ring_desc) < 256))
++		return;
++
++	start_ring(ring, frames, count);
++}
++
+ static bool tb_ring_empty(struct tb_ring *ring)
+ {
+ 	guard(spinlock_irqsave)(&ring->lock);
+ 	return list_empty(&ring->in_flight);
+ }
+ 
++/*
++ * ring_sync_irq() - wait for the interrupt handler of a ring
++ *
++ * nhi_msi_thread() invokes the callbacks of the frames it has harvested
++ * after dropping the locks, so make sure it has finished with any frames
++ * of a ring that has been stopped or dissociated from the NHI.
++ */
++static void ring_sync_irq(struct tb_ring *ring)
++{
++	if (ring->irq > 0)
++		synchronize_irq(ring->irq);
++}
++
+ /**
+  * tb_ring_flush() - Waits for a ring to be empty
+  * @ring: Ring to wait
+@@ -881,6 +1004,8 @@
+ 	spin_unlock(&ring->lock);
+ 	spin_unlock_irq(&ring->nhi->lock);
+ 
++	ring_sync_irq(ring);
++
+ 	/*
+ 	 * schedule ring->work to invoke callbacks on all remaining frames.
+ 	 */
+@@ -906,7 +1031,7 @@
+ 	spin_lock_irq(&ring->nhi->lock);
+ 	/*
+ 	 * Dissociate the ring from the NHI. This also ensures that
+-	 * nhi_interrupt_work cannot reschedule ring->work.
++	 * nhi_msi_thread() cannot harvest its frames anymore.
+ 	 */
+ 	if (ring->is_tx)
+ 		ring->nhi->tx_rings[ring->hop] = NULL;
+@@ -919,6 +1044,8 @@
+ 	}
+ 	spin_unlock_irq(&ring->nhi->lock);
+ 
++	ring_sync_irq(ring);
++
+ 	if (nhi->ops->release_ring_irq)
+ 		nhi->ops->release_ring_irq(ring);
+ 
+@@ -935,8 +1062,8 @@
+ 
+ 	/*
+ 	 * ring->work can no longer be scheduled (it is scheduled only
+-	 * by nhi_interrupt_work, ring_stop and ring_msix). Wait for it
+-	 * to finish before freeing the ring.
++	 * by ring_stop and ring_msix). Wait for it to finish before
++	 * freeing the ring.
+ 	 */
+ 	flush_work(&ring->work);
+ 	lockdep_unregister_key(&ring->lock_key);
+@@ -1022,27 +1149,77 @@
+ 	return (enum nhi_fw_mode)val;
+ }
+ 
+-void nhi_interrupt_work(struct work_struct *work)
++irqreturn_t nhi_msi_thread(int irq, void *data)
+ {
+-	struct tb_nhi *nhi = container_of(work, typeof(*nhi), interrupt_work);
++	struct tb_nhi *nhi = data;
++	LIST_HEAD(completed_frames);
++	unsigned long flags;
+ 	int value = 0; /* Suppress uninitialized usage warning. */
+ 	int bit;
+ 	int hop = -1;
+ 	int type = 0; /* current interrupt type 0: TX, 1: RX, 2: RX overflow */
++	u64 entry_ns = 0, lock_ns = 0, read_ns = 0;
++	int rx_head = -1, rx_tail = -1, rx_size = -1;
++	int rx_done = -1, rx_posted = -1;
+ 	struct tb_ring *ring;
+ 
+-	spin_lock_irq(&nhi->lock);
++	if (nhi->nm14.enabled && !READ_ONCE(nhi->nm14.status_ns))
++		entry_ns = ktime_get_ns();
++	spin_lock_irqsave(&nhi->lock, flags);
++	if (entry_ns)
++		lock_ns = ktime_get_ns();
+ 
+ 	/*
+ 	 * Starting at REG_RING_NOTIFY_BASE there are three status bitfields
+ 	 * (TX, RX, RX overflow). We iterate over the bits and read a new
+-	 * dwords as required. The registers are cleared on read.
++	 * dwords as required. The registers are cleared on read, unless
++	 * auto-clear is disabled, in which case the bits that were set have
++	 * to be written back to REG_RING_INT_CLEAR.
+ 	 */
+ 	for (bit = 0; bit < 3 * nhi->hop_count; bit++) {
+-		if (bit % 32 == 0)
++		if (bit % 32 == 0) {
+ 			value = ioread32(nhi->iobase
+ 					 + REG_RING_NOTIFY_BASE
+ 					 + 4 * (bit / 32));
++			if (!(nhi->quirks & QUIRK_AUTO_CLEAR_INT))
++				iowrite32(value, nhi->iobase
++					  + REG_RING_INT_CLEAR
++					  + 4 * (bit / 32));
++		}
++		if (!bit && nhi->nm14.enabled && !nhi->nm14.status_ns) {
++			nhi->nm14.first_status = value;
++			read_ns = ktime_get_ns();
++			WRITE_ONCE(nhi->nm14.status_ns, read_ns);
++			ring = nhi->rx_rings[0];
++			if (ring) {
++				spin_lock(&ring->lock);
++				rx_head = ring->head;
++				rx_tail = ring->tail;
++				rx_size = ring->size;
++				/*
++				 * One bounded snapshot of coherent DMA memory.
++				 * No extra MMIO read, no change to the consumer.
++				 * Descriptors may complete during this observation.
++				 */
++				if (ring->running && ring->descriptors &&
++				    rx_size > 1 && rx_size <= 32 &&
++				    rx_tail >= 0 && rx_tail < rx_size &&
++				    rx_head >= 0 && rx_head < rx_size) {
++					int pos;
++
++					rx_done = 0;
++					rx_posted = 0;
++					for (pos = rx_tail; pos != rx_head;
++					     pos = (pos + 1) % rx_size) {
++						u32 state = ring->descriptors[pos].flags;
++
++						rx_done += !!(state & RING_DESC_COMPLETED);
++						rx_posted += !!(state & RING_DESC_POSTED);
++					}
++				}
++				spin_unlock(&ring->lock);
++			}
++		}
+ 		if (++hop == nhi->hop_count) {
+ 			hop = 0;
+ 			type++;
+@@ -1050,6 +1227,18 @@
+ 		if ((value & (1 << (bit % 32))) == 0)
+ 			continue;
+ 		if (type == 2) {
++			if (!hop && nhi->nm14.enabled && !nhi->nm14.overflow_seen) {
++				u64 now = ktime_get_ns();
++
++				nhi->nm14.overflow_seen = true;
++				dev_info(nhi->dev,
++					 "NM14 overflow_ns=%llu paths=%u word=%d status=%#x first=%#x read_ns=%llu irq_ns=%llu tx_ns=%llu rx_ns=%llu post_ns=%llu primed_ns=%llu\n",
++					 now, nhi->hop_count, bit / 32, (u32)value,
++					 nhi->nm14.first_status, nhi->nm14.status_ns,
++					 READ_ONCE(nhi->nm14.irq_ns), READ_ONCE(nhi->nm14.tx_ns),
++					 READ_ONCE(nhi->nm14.rx_ns), READ_ONCE(nhi->nm14.post_ns),
++					 READ_ONCE(nhi->nm14.primed_ns));
++			}
+ 			dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
+ 			continue;
+ 		}
+@@ -1066,18 +1255,39 @@
+ 		}
+ 
+ 		spin_lock(&ring->lock);
+-		__ring_interrupt(ring);
++		/*
++		 * Harvest the completions right away instead of deferring
++		 * to ring->work, so that the RX buffers are reposted without
++		 * another scheduling delay during a burst.
++		 */
++		if (ring->start_poll)
++			__ring_interrupt(ring);
++		else if (ring->running)
++			ring_harvest(ring, &completed_frames);
+ 		spin_unlock(&ring->lock);
+ 	}
+-	spin_unlock_irq(&nhi->lock);
++	spin_unlock_irqrestore(&nhi->lock, flags);
++
++	if (!list_empty(&completed_frames))
++		ring_process_completions(&completed_frames);
++
++	if (read_ns)
++		dev_info(nhi->dev, "NM14 thread_ns=%llu lock_ns=%llu read_ns=%llu rx_head=%d rx_tail=%d rx_size=%d rx_done=%d rx_posted=%d\n",
++			 entry_ns, lock_ns, read_ns, rx_head, rx_tail, rx_size,
++			 rx_done, rx_posted);
++	return IRQ_HANDLED;
+ }
++EXPORT_SYMBOL_GPL(nhi_msi_thread);
+ 
+ irqreturn_t nhi_msi(int irq, void *data)
+ {
+ 	struct tb_nhi *nhi = data;
+-	schedule_work(&nhi->interrupt_work);
+-	return IRQ_HANDLED;
++
++	if (nhi->nm14.enabled && !READ_ONCE(nhi->nm14.irq_ns))
++		WRITE_ONCE(nhi->nm14.irq_ns, ktime_get_ns());
++	return IRQ_WAKE_THREAD;
+ }
++EXPORT_SYMBOL_GPL(nhi_msi);
+ 
+ static int __nhi_suspend_noirq(struct device *dev, bool wakeup)
+ {
+@@ -1091,8 +1301,15 @@
+ 
+ 	if (nhi->ops->suspend_noirq) {
+ 		ret = nhi->ops->suspend_noirq(tb->nhi, wakeup);
+-		if (ret)
++		if (ret) {
++			/*
++			 * The PM core does not call resume_noirq for a
++			 * device whose suspend_noirq failed, so resume
++			 * the domain here.
++			 */
++			tb_domain_resume_noirq(tb);
+ 			return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1165,6 +1382,13 @@
+ {
+ 	struct tb *tb = dev_get_drvdata(dev);
+ 
++	/*
++	 * The noirq callbacks expect the NHI to be active. The PCI core
++	 * resumes a runtime suspended device before calling this, do the
++	 * same for the NHIs that are not PCI devices.
++	 */
++	pm_runtime_resume(dev);
++
+ 	return tb_domain_suspend(tb);
+ }
+ 
+@@ -1195,8 +1419,14 @@
+ 
+ 	if (nhi->ops->runtime_suspend) {
+ 		ret = nhi->ops->runtime_suspend(tb->nhi);
+-		if (ret)
++		if (ret) {
++			/*
++			 * The PM core does not call runtime_resume after a
++			 * failed runtime_suspend, so resume the domain here.
++			 */
++			tb_domain_runtime_resume(tb);
+ 			return ret;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -1235,6 +1465,7 @@
+ 	if (nhi->ops->shutdown)
+ 		nhi->ops->shutdown(nhi);
+ }
++EXPORT_SYMBOL_GPL(nhi_shutdown);
+ 
+ static void nhi_reset(struct tb_nhi *nhi)
+ {
+@@ -1318,6 +1549,8 @@
+ 	if (!nhi->ops->init_interrupts)
+ 		return dev_err_probe(dev, -EINVAL, "missing required NHI ops\n");
+ 
++	nhi->nm14.enabled = of_machine_is_compatible("medion,sprchrgd14s1") &&
++			    !strcmp(dev_name(dev), "15600000.usb4-router");
+ 	nhi->hop_count = ioread32(nhi->iobase + REG_CAPS) & 0x3ff;
+ 	dev_dbg(dev, "total paths: %d\n", nhi->hop_count);
+ 
+@@ -1333,12 +1566,12 @@
+ 	/* In case someone left them on. */
+ 	nhi_disable_interrupts(nhi);
+ 
++	/* A threaded interrupt can run as soon as the IRQ is registered. */
++	spin_lock_init(&nhi->lock);
+ 	res = nhi->ops->init_interrupts(nhi);
+ 	if (res)
+ 		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
+ 
+-	spin_lock_init(&nhi->lock);
+-
+ 	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+ 	if (res)
+ 		return dev_err_probe(dev, res, "failed to set DMA mask\n");
+@@ -1361,6 +1594,12 @@
+ 	nhi->host_reset = host_reset;
+ 
+ 	res = tb_domain_add(tb, host_reset);
++	if (nhi->nm14.enabled)
++		dev_info(dev,
++			 "NM14 ctl rc=%d tx_ns=%llu rx_ns=%llu post_ns=%llu primed_ns=%llu irq_ns=%llu\n",
++			 res, READ_ONCE(nhi->nm14.tx_ns), READ_ONCE(nhi->nm14.rx_ns),
++			 READ_ONCE(nhi->nm14.post_ns), READ_ONCE(nhi->nm14.primed_ns),
++			 READ_ONCE(nhi->nm14.irq_ns));
+ 	if (res) {
+ 		/*
+ 		 * At this point the RX/TX rings might already have been
+@@ -1382,6 +1621,7 @@
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(nhi_probe);
+ 
+ /*
+  * The tunneled pci bridges are siblings of us. Use resume_noirq to reenable
+@@ -1404,3 +1644,4 @@
+ 	.runtime_suspend = nhi_runtime_suspend,
+ 	.runtime_resume = nhi_runtime_resume,
+ };
++EXPORT_SYMBOL_GPL(nhi_pm_ops);
+diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
+--- a/drivers/thunderbolt/nhi.h
++++ b/drivers/thunderbolt/nhi.h
+@@ -11,6 +11,9 @@
+ 
+ #include <linux/thunderbolt.h>
+ 
++void nhi_start_control_rx(struct tb_ring *ring, struct ring_frame **frames,
++			  unsigned int count);
++
+ enum nhi_fw_mode {
+ 	NHI_FW_SAFE_MODE,
+ 	NHI_FW_AUTH_MODE,
+@@ -31,8 +34,8 @@
+ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi);
+ void nhi_enable_int_throttling(struct tb_nhi *nhi);
+ void nhi_disable_interrupts(struct tb_nhi *nhi);
+-void nhi_interrupt_work(struct work_struct *work);
+ irqreturn_t nhi_msi(int irq, void *data);
++irqreturn_t nhi_msi_thread(int irq, void *data);
+ irqreturn_t ring_msix(int irq, void *data);
+ int nhi_probe(struct tb_nhi *nhi);
+ void nhi_shutdown(struct tb_nhi *nhi);
+@@ -53,6 +56,7 @@
+  * @release_ring_irq: NHI specific interrupt release hook
+  * @is_present: Whether the device is currently present on the parent bus
+  * @init_interrupts: NHI specific interrupt initialization hook
++ * @post_switch_suspend: NHI specific hook to call before suspending a switch
+  */
+ struct tb_nhi_ops {
+ 	int (*init)(struct tb_nhi *nhi);
+@@ -68,6 +72,7 @@
+ 	void (*release_ring_irq)(struct tb_ring *ring);
+ 	bool (*is_present)(struct tb_nhi *nhi);
+ 	int (*init_interrupts)(struct tb_nhi *nhi);
++	void (*pre_switch_suspend)(struct tb_nhi *nhi);
+ };
+ 
+ /*
+diff --git a/drivers/thunderbolt/pci.c b/drivers/thunderbolt/pci.c
+--- a/drivers/thunderbolt/pci.c
++++ b/drivers/thunderbolt/pci.c
+@@ -206,14 +206,13 @@
+ 		if (nvec < 0)
+ 			return nvec;
+ 
+-		INIT_WORK(&nhi->interrupt_work, nhi_interrupt_work);
+-
+ 		irq = pci_irq_vector(pdev, 0);
+ 		if (irq < 0)
+ 			return irq;
+ 
+-		res = devm_request_irq(&pdev->dev, irq, nhi_msi,
+-				       IRQF_NO_SUSPEND, "thunderbolt", nhi);
++		res = devm_request_threaded_irq(&pdev->dev, irq, nhi_msi,
++						nhi_msi_thread,
++						IRQF_NO_SUSPEND, "thunderbolt", nhi);
+ 		if (res)
+ 			return res;
+ 	}
+@@ -311,14 +310,8 @@
+ 	struct tb_nhi_pci *nhi_pci = nhi_to_pci(nhi);
+ 	struct pci_dev *pdev = to_pci_dev(nhi->dev);
+ 
+-	/*
+-	 * We have to release the irq before calling flush_work. Otherwise an
+-	 * already executing IRQ handler could call schedule_work again.
+-	 */
+-	if (!pdev->msix_enabled) {
++	if (!pdev->msix_enabled)
+ 		devm_free_irq(nhi->dev, pdev->irq, nhi);
+-		flush_work(&nhi->interrupt_work);
+-	}
+ 	ida_destroy(&nhi_pci->msix_ida);
+ }
+ 
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -0,0 +1,2800 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#include <linux/align.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/devm-helpers.h>
++#include <linux/errno.h>
++#include <linux/firmware.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/overflow.h>
++#include <linux/phy/phy.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_runtime.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/smem.h>
++#include <linux/unaligned.h>
++#include <linux/units.h>
++#include <linux/usb/pd.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_mux.h>
++#include <linux/usb/typec_tbt.h>
++#include <linux/usb/typec.h>
++#include <linux/workqueue.h>
++
++#include <dt-bindings/reset/qcom,glymur-usb4.h>
++
++#include "nhi.h"
++#include "nhi_regs.h"
++#include "qcom.h"
++#include "tb.h"
++
++/*
++ * The router's operational ability is directly tied to the mode and power state of the QMPPHY
++ * (and thus to cable presence). The router (transitively) sources its clocks from the PHY,
++ * although it may operate in reduced capacity even when it's off (by muxing its inputs to the
++ * 19.2 MHz XO clock source). That 'reduced mode' allows for register access, but not TBT linkup.
++ *
++ * At probe time, that mechanism is used to bootstrap the router regardless of the plug state
++ * (since forcefully switching the PHY to USB4 mode would disrupt a USB3/DP link on that port).
++ * Then, upon a USB4/TBT3 typec_mux event the PHY is reconfigured, the clocks are reconfigured to
++ * follow, the uC is brought online and a BEGIN_HSE command is sent to the router, which can take
++ * a couple seconds to complete.
++ *
++ * Upon unplug, the router has to be immediately torn down (including the clocks scaffolding and
++ * the PHY) to unblock the port for a potentially soon-to-be-plugged USB3/DP device.
++ *
++ * Suspend/resume sequences require a handshake with the uC, as that influences the state of some
++ * clocks and failing to follow that ends up in a hard crash of the entire platform.
++ *
++ * This is modeled as an explicit state machine (enum qcusb4_hw_state), with all transitions
++ * serialized by state_lock:
++ *
++ *   OFF --probe--> IDLE <--reconcile--> LINK
++ *                    \                   /
++ *                     +---> ASLEEP <----+   (runtime/system sleep, uC handshake)
++ *
++ * The Type-C callbacks record what state they want (->desired_state) and kick the reconcile work,
++ * which runs the IDLE <-> LINK transitions. Cable removal is LINK -> IDLE, which cycles the domain
++ * and the router through a full sleep (TBT layer _SLP first, then the uC handshake) to hand the PHY
++ * back, then cold-restarts the router on XO (a sleep exit would have the FW go for the PHY it no
++ * longer has), so the TBT core sees a regular unplug. The PHY must never be taken away outside of
++ * that handshake. For the same reason, sleep entered from IDLE is exited through a cold restart, as
++ * the cable may have been plugged in meanwhile. Two gates protect against unclocked access from
++ * outside the state machine: uc_online for FW commands and mmio_ok for the PCIe reset controller.
++ */
++
++/* ROUTER_CS registers */
++#define ROUTER_CS_CS_1			0x4
++#define ROUTER_CS_CS_5			0x14
++
++#define is_usb4v2(q)			((q)->match_data->entries[(q)->instance_idx].usb4v2_capable)
++
++/* LANEn_CS registers */
++#define UC_RAM_DROM_OFFSET_V1		0xdf20
++#define UC_RAM_DROM_OFFSET_V2		0xff20
++#define UC_RAM_DROM_OFFSET(q)		(is_usb4v2((q)) ? \
++					 UC_RAM_DROM_OFFSET_V2 : UC_RAM_DROM_OFFSET_V1)
++
++#define LANEn_CS_CS_1(q)		(is_usb4v2(q) ? 0x58 : 0x50)
++#define LANEn_CS_CS_1_ADAPTER_STATE	GENMASK(29, 26)
++#define LANEn_CS_CS_18(q)		(is_usb4v2(q) ? 0xac : 0xa4)
++#define LANEn_CS_CS_19(q)		(is_usb4v2(q) ? 0xb0 : 0xa8)
++
++/* PORT_GROUP registers */
++#define PORT_GROUP_LANE_CFG		0x0
++#define LANE_CFG_CLx_SUPPORT(q)		(is_usb4v2(q) ? GENMASK(21, 19) : GENMASK(23, 21))
++#define PORT_GROUP_FCM_2_CFG		0x64
++ #define FCM_2_CFG_DIS_ANY_HOPID	BIT(6)
++
++/* SIDEBAND registers */
++#define SIDEBAND_TX_CTRL		0xc
++ #define SB_TX_CTRL_TX_ENABLE		BIT(31)
++
++/* UC_PER registers */
++#define UC_PER_CONTROL			0x1000
++ #define PER_CONTROL_UC_ENABLE		BIT(0)
++#define UC_PER_SW_TRIGGERS_UC_IRQ	0x100c
++#define UC_PER_FW_INT_STATUS_SET	0x1010
++#define UC_PER_FW_INT_CLR		0x1018
++ #define PER_FW_INT_CLR_CLR		BIT(0)
++#define UC_PER_FW_INT_MASK		0x101c
++ #define PER_FW_INT_MASK_FW_INT		BIT(0)
++
++/* CFG registers */
++#define CFG_SYS_CLK_CGC			0x0
++ #define SYS_CLK_CGC_SYS_CLK_EN_USBAP	BIT(7)
++
++/* USBAP_CONFIG registers */
++#define USBAP_CFG_SYNC_RST_USB3		0x0
++ #define RST_USB3_RST			BIT(0)
++#define USBAP_CFG_USB4_MODE		0x4
++ #define USB4_MODE_USB4_MODE		BIT(0)
++#define USBAP_CFG_RXTERM_BACKDOOR_CTRL	0x10
++#define USBAP_CFG_RXTERM_BACKDOOR_STS	0x14
++ #define RXTERM_RX_TERM			BIT(0)
++#define USBAP_CFG_PHYSTATUS_EN		0x18
++ #define PHYSTATUS_EN_EN		BIT(0)
++
++/* PCIEAP_CONFIG registers */
++#define PCIEAP_CONFIG_SYNC_RST		0x0
++ #define PCIEAP_SYNC_RST_PCIE		BIT(0)
++#define PCIEAP_CONFIG_IRQ_STATUS	0x0c
++ #define PCIEAP_IRQ_PE_DEASSERT		BIT(3)
++ #define PCIEAP_IRQ_PE_ASSERT		BIT(2)
++#define PCIEAP_CONFIG_IRQ_MASK		0x10
++#define PCIEAP_CONFIG_IRQ_CLEAR		0x14
++
++/*
++ * The adapter block, in the "pcie" region. Bit 22 is set on a USB4 v2 router
++ * once the pipe is released; it is the same bit as PCIEAP_TX_CFG below.
++ * PERST# requests follow it: the router clears a bit once it has acted on it.
++ */
++#define PCIEAP_PERST			0x8
++ #define PCIEAP_PERST_ASSERT		BIT(0)
++ #define PCIEAP_PERST_DEASSERT		BIT(1)
++ #define PCIEAP_PERST_TIMEOUT_US		10000
++
++/* PCIEAP (USB4 v2 router) registers */
++#define PCIEAP_TX_CFG			0x0
++ #define PCIEAP_TX_CFG_EN_FLUSH_MISSING_SOP	BIT(22)
++
++/* Tunnelled PCIe root complex lifetime */
++#define QCOM_USB4_PCIE_START_ATTEMPTS	5
++#define QCOM_USB4_PCIE_RETRY_MS		500
++
++/* ROUTER_CONFIG registers */
++#define ROUTER_CONFIG_CS_6		0x18
++ #define CS_6_ROUTER_READY		BIT(24)
++#define ROUTER_CONFIG_CS_7		0x1c
++#define ROUTER_CONFIG_CS_8		0x20
++
++struct qcom_usb4_fw_event {
++	u8 opcode;
++	u8 params[];
++} __packed;
++
++struct qcom_usb4_fw_events {
++	__le16 num_entries;
++	__le16 entry_size;
++	__le32 next_entry_index;
++	__le16 num_unread_entries; /* This only guarantees num_unread >= num_entries */
++	u8 res[6];
++	struct qcom_usb4_fw_event entries[];
++} __packed;
++
++#define FW_EV_BUF_SIZE			SZ_8K
++
++enum qcom_usb4_fw_cmd {
++	FW_CMD_BEGIN_HSE = 0x1,
++
++	FW_CMD_ENABLE_PHY_PRESETS = 0x2,
++#define PHY_PRESETS_DEFAULT (BIT(0) | BIT(1) | BIT(5) | BIT(6) | BIT(10) | BIT(11))
++
++	FW_CMD_LIMIT_LOGLEVEL = 0x3,
++#define LOG_LEVEL_ALL			0
++#define LOG_LEVEL_WARN			1
++#define LOG_LEVEL_ERR			2
++#define LOG_LEVEL_NONE			3
++
++	/* Only makes sense to call this after FW_MSG_SLEEP_READY */
++	FW_CMD_COMPLETE_SLEEP = 0x4,
++
++	/* Reconfigure the internals to restore the link (or handle an in-sleep disconnect) */
++	FW_CMD_WAKEUP = 0x5,
++#define WAKEUP_REASON_DEVICE		0
++#define WAKEUP_REASON_CBL_DIS		1
++#define WAKEUP_REASON_CBL_CON		2
++#define WAKEUP_REASON_SYSTEM		3
++
++	/* The router alone can't differentiate between physical and logical disconnects */
++	FW_CMD_PHYS_DISCONNECT = 0x6,
++
++	FW_CMD_DEPRECATED	= 0x7,
++
++	/* USB4v2 introduced more tuning presets */
++	FW_CMD_ENABLE_PHY_PRESETS_MSB = 0x8,
++
++	/* Notify the uC that we're done with the Host Router Reset */
++	FW_CMD_HRR_DONE = 0x9,
++
++	FW_CMD_WA_DONE = 0xa,
++#define WA_DONE_USBAP_RXTERM		1
++};
++
++/* Must be called with the mux clocks enabled */
++static int qcusb4_select_rx_clock_source(struct qcom_usb4 *qcusb4,
++					 bool fast_clock)
++{
++	struct clk *rx0 = qcusb4->mux_clks[MUX_CLK_PHY_RX0].clk;
++	struct clk *rx1 = qcusb4->mux_clks[MUX_CLK_PHY_RX1].clk;
++	unsigned long rate = fast_clock ? ULONG_MAX : 19200000;
++	int ret;
++
++	clk_disable_unprepare(rx0);
++	clk_disable_unprepare(rx1);
++
++	/* No error unwinding on purpose, failure here is borderline impossible and catastrophic */
++	ret = clk_set_rate(rx0, rate);
++	if (ret) {
++		dev_err(qcusb4->nhi.dev, "Failed to select RX0 clock source: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_set_rate(rx1, rate);
++	if (ret) {
++		dev_err(qcusb4->nhi.dev, "Failed to select RX1 clock source: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(rx0);
++	if (ret) {
++		dev_err(qcusb4->nhi.dev, "Failed to re-enable the RX0 clock: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(rx1);
++	if (ret)
++		dev_err(qcusb4->nhi.dev, "Failed to re-enable the RX1 clock: %d\n", ret);
++
++	return ret;
++}
++
++static int __qcusb4_fw_cmd(struct qcom_usb4 *qcusb4, enum qcom_usb4_fw_cmd msg, u32 args)
++{
++	u32 cmd;
++	u32 val;
++
++	lockdep_assert_held(&qcusb4->uc_cmd_lock);
++
++	/* The uC is either down, or about to be */
++	if (!qcusb4->uc_online) {
++		dev_warn_ratelimited(qcusb4->nhi.dev,
++				     "Dropping cmd=0x%x arg=0x%x, the uC is not running\n",
++				     msg, args);
++		return -EAGAIN;
++	}
++
++	pm_runtime_mark_last_busy(qcusb4->nhi.dev);
++
++	cmd = FIELD_PREP(GENMASK(31, 8), args) |
++	      FIELD_PREP(GENMASK(7, 0), msg);
++
++	writel(cmd, qcusb4->uc_per + UC_PER_SW_TRIGGERS_UC_IRQ);
++
++	if (readl_poll_timeout(qcusb4->uc_per + UC_PER_SW_TRIGGERS_UC_IRQ,
++			       val, !val, 10, 10 * USEC_PER_MSEC)) {
++		dev_err(qcusb4->nhi.dev, "Firmware failed to clear cmd 0x%08x\n", cmd);
++		return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++static int qcusb4_fw_cmd(struct qcom_usb4 *qcusb4, enum qcom_usb4_fw_cmd msg, u32 args)
++{
++	guard(mutex)(&qcusb4->uc_cmd_lock);
++
++	return __qcusb4_fw_cmd(qcusb4, msg, args);
++}
++
++/*
++ * Send a command that the FW acks with an event. The completion is re-armed under uc_cmd_lock,
++ * so that a stale ack from an earlier command can't satisfy the wait.
++ */
++static int qcusb4_fw_cmd_wait(struct qcom_usb4 *qcusb4, enum qcom_usb4_fw_cmd msg, u32 args,
++			      struct completion *done, unsigned int timeout_ms)
++{
++	int ret;
++
++	scoped_guard(mutex, &qcusb4->uc_cmd_lock) {
++		reinit_completion(done);
++
++		ret = __qcusb4_fw_cmd(qcusb4, msg, args);
++		if (ret)
++			return ret;
++	}
++
++	if (!wait_for_completion_timeout(done, msecs_to_jiffies(timeout_ms)))
++		return -ETIMEDOUT;
++
++	return 0;
++}
++
++enum qcom_usb4_fw_msg {
++	FW_MSG_MESSAGE = 0x1,
++	FW_MSG_ERR = 0x2,
++	FW_MSG_TEST_RES = 0x3,
++	/* Fires after a successful handling of FW_CMD_COMPLETE_SLEEP */
++	FW_MSG_SLEEP_DONE = 0x4,
++	/* Fires after a packet with opcode = USB4_SB_OPCODE_ROUTER_OFFLINE is handled */
++	FW_MSG_EXIT_OFFLINE = 0x5,
++	/* Fires after any sort of (incl. logical) disconnect has been detected */
++	FW_MSG_DISCONNECT = 0x6,
++	/* Fires after a successful handling of ROUTER_CS_5.SLP becoming set */
++	FW_MSG_SLEEP_READY = 0x7,
++	/* "A specific software workaround must be applied immediately" */
++	FW_MSG_TRIGGER = 0x8,
++#define WA_TRIGGER_USBAP_RXTERM		3
++
++	/* "found hotplug with HopId > 1" */
++	FW_MSG_CHAINED_HOTPLUG = 0x9,
++	/* Fires after a HRR request arrives, needs to be acked with FW_CMD_HRR_DONE */
++	FW_MSG_HOST_RESET = 0xa,
++	FW_MSG_HSE_STATS = 0xb,
++	FW_MSG_FOM_STATS = 0xc,
++};
++
++static void qcom_usb4_fw_clear_irq(struct qcom_usb4 *qcusb4)
++{
++	/* Clear the irq - this resets the unread message counter on the FW side */
++	writel(PER_FW_INT_CLR_CLR, qcusb4->uc_per + UC_PER_FW_INT_CLR);
++	readl(qcusb4->uc_per + UC_PER_FW_INT_CLR);
++}
++
++static bool qcom_usb4_fw_event_ring_valid(struct qcom_usb4 *qcusb4, u32 data_off,
++					  u16 total_entries, u16 entry_size, u32 *ring_size)
++{
++	u32 entries_size;
++
++	if (!total_entries || entry_size < sizeof(struct qcom_usb4_fw_event))
++		return false;
++
++	if (check_mul_overflow((u32)total_entries, (u32)entry_size, &entries_size))
++		return false;
++
++	if (check_add_overflow((u32)sizeof(struct qcom_usb4_fw_events),
++			       entries_size, ring_size))
++		return false;
++
++	if (*ring_size > FW_EV_BUF_SIZE)
++		return false;
++
++	if (data_off > qcusb4->uc_ram_size - *ring_size)
++		return false;
++
++	return true;
++}
++
++/*
++ * The FW exposes a ring buffer with no 'event processing done' acking (i.e. the event may be gone
++ * before we process it).
++ *
++ * Accessing that data happens by directly reading the uC's RAM at a given offset.
++ * The uC is clocked by the SYS clock (part of qcusb4->mux_clks), so care must be taken to disable
++ * this IRQ, to prevent system crashes.
++ */
++static irqreturn_t qcom_usb4_fw_irq_handler(int irq, void *data)
++{
++	struct qcom_usb4 *qcusb4 = data;
++	u16 total_entries;
++	u16 entry_size;
++	u32 ring_size;
++	u32 data_off;
++
++	if (unlikely(!qcusb4->fw_ev_rb_base)) {
++		data_off = readl(qcusb4->uc_per + UC_PER_FW_INT_STATUS_SET);
++		if (!IS_ALIGNED(data_off, sizeof(u32)) ||
++		    data_off > qcusb4->uc_ram_size - sizeof(struct qcom_usb4_fw_events)) {
++			dev_err_ratelimited(qcusb4->nhi.dev,
++					    "Invalid FW event ring offset 0x%x\n",
++					    data_off);
++			qcom_usb4_fw_clear_irq(qcusb4);
++			return IRQ_HANDLED;
++		}
++
++		total_entries = lower_16_bits(readl(qcusb4->uc_ram + data_off));
++		entry_size = upper_16_bits(readl(qcusb4->uc_ram + data_off));
++
++		if (!qcom_usb4_fw_event_ring_valid(qcusb4, data_off, total_entries,
++						   entry_size, &ring_size)) {
++			dev_err_ratelimited(qcusb4->nhi.dev,
++					    "Invalid FW event ring: off=0x%x entries=%u size=%u\n",
++					    data_off, total_entries, entry_size);
++			qcom_usb4_fw_clear_irq(qcusb4);
++			return IRQ_HANDLED;
++		}
++
++		qcusb4->fw_ev_rb_base = qcusb4->uc_ram + data_off;
++		qcusb4->fw_ev_total_entry_num = total_entries;
++		qcusb4->fw_ev_entry_size = entry_size;
++		qcusb4->fw_ev_ring_size = ring_size;
++		qcusb4->next_fw_ev_idx = 0;
++	}
++
++	return IRQ_WAKE_THREAD;
++}
++
++static int qcusb4_usbap_rxterm_wa(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	u32 val;
++	int ret;
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++	writel(val & ~PHYSTATUS_EN_EN, qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++	writel(val | RST_USB3_RST, qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++
++	ret = reset_control_assert(qcusb4->usb_pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't assert usb_pipe reset\n");
++
++	usleep_range(100, 150);
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++	writel(val | PHYSTATUS_EN_EN, qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++
++	val = readl(qcusb4->cfg + CFG_SYS_CLK_CGC);
++	writel(val & ~SYS_CLK_CGC_SYS_CLK_EN_USBAP, qcusb4->cfg + CFG_SYS_CLK_CGC);
++
++	ret = reset_control_deassert(qcusb4->usb_pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't deassert usb_pipe reset\n");
++
++	usleep_range(100, 150);
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++	writel(val & ~RST_USB3_RST, qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_RXTERM_BACKDOOR_CTRL);
++	writel(val | RXTERM_RX_TERM, qcusb4->usb_cfg + USBAP_CFG_RXTERM_BACKDOOR_CTRL);
++
++	return qcusb4_fw_cmd(qcusb4, FW_CMD_WA_DONE, WA_DONE_USBAP_RXTERM);
++}
++
++static irqreturn_t qcom_usb4_fw_irq_thread(int irq, void *data)
++{
++	struct qcom_usb4 *qcusb4 = data;
++	struct qcom_usb4_fw_events *fw_events = qcusb4->fw_events_buf;
++	struct device *dev = qcusb4->nhi.dev;
++	u32 entry_size = qcusb4->fw_ev_entry_size;
++	u16 num_new_entries, num_to_end;
++	void __iomem *entries;
++	u32 next_entry_index;
++
++	if (!qcusb4->fw_ev_rb_base || !qcusb4->fw_ev_ring_size) {
++		qcom_usb4_fw_clear_irq(qcusb4);
++		return IRQ_HANDLED;
++	}
++
++	/*
++	 * Clear before reading the write index. Otherwise an event written in between gets its IRQ
++	 * cleared, but not read, and sits in the ring until something else fires the IRQ.
++	 */
++	qcom_usb4_fw_clear_irq(qcusb4);
++
++	next_entry_index = readl(qcusb4->fw_ev_rb_base +
++				 offsetof(struct qcom_usb4_fw_events, next_entry_index));
++	if (next_entry_index >= qcusb4->fw_ev_total_entry_num) {
++		dev_err_ratelimited(dev, "Invalid FW event index %u/%u\n",
++				    next_entry_index, qcusb4->fw_ev_total_entry_num);
++		return IRQ_HANDLED;
++	}
++
++	/* Check for ringbuffer rollover */
++	if (next_entry_index < qcusb4->next_fw_ev_idx)
++		num_new_entries = qcusb4->fw_ev_total_entry_num - qcusb4->next_fw_ev_idx
++				  + next_entry_index;
++	else
++		num_new_entries = next_entry_index - qcusb4->next_fw_ev_idx;
++
++	/* Grab the header and the new entries (wrapping around) from the uC's RAM */
++	memcpy_fromio(fw_events, qcusb4->fw_ev_rb_base, sizeof(*fw_events));
++	entries = qcusb4->fw_ev_rb_base + offsetof(struct qcom_usb4_fw_events, entries);
++	num_to_end = min_t(u16, num_new_entries,
++			   qcusb4->fw_ev_total_entry_num - qcusb4->next_fw_ev_idx);
++	memcpy_fromio((void *)fw_events->entries + entry_size * qcusb4->next_fw_ev_idx,
++		      entries + entry_size * qcusb4->next_fw_ev_idx, entry_size * num_to_end);
++	memcpy_fromio(fw_events->entries, entries, entry_size * (num_new_entries - num_to_end));
++	/* Make sure we get the events before proceeding */
++	mb();
++
++	if (le16_to_cpu(fw_events->num_unread_entries) >= qcusb4->fw_ev_total_entry_num)
++		dev_warn_ratelimited(dev, "FW event ring overflowed, events were lost\n");
++
++	for (int i = 0; i < num_new_entries; i++) {
++		struct qcom_usb4_fw_event *ev;
++		u16 payload_size = qcusb4->fw_ev_entry_size - sizeof(*ev);
++
++		ev = (void *)fw_events->entries +
++		     (qcusb4->fw_ev_entry_size * qcusb4->next_fw_ev_idx++);
++
++		switch (ev->opcode) {
++		case FW_MSG_MESSAGE:
++			dev_info(qcusb4->nhi.dev, "FW MSG: %.*s\n", payload_size, ev->params);
++			break;
++		case FW_MSG_ERR:
++			if (payload_size < 3) {
++				dev_err(dev, "Malformed FW error event\n");
++				break;
++			}
++
++			u8 error = ev->params[0];
++			u16 extradata = (ev->params[2] << 8) | ev->params[1];
++
++			dev_err(qcusb4->nhi.dev, "Received FW error: %u (data: 0x%x)\n",
++				error, extradata);
++			break;
++		case FW_MSG_SLEEP_DONE:
++			complete(&qcusb4->sleep_acked);
++			dev_dbg(qcusb4->nhi.dev, "FW Sleep done\n");
++			break;
++		case FW_MSG_EXIT_OFFLINE:
++			dev_err(qcusb4->nhi.dev, "FW exit offline\n");
++			break;
++		case FW_MSG_DISCONNECT:
++			if (!payload_size) {
++				dev_err(dev, "Malformed FW disconnect event\n");
++				break;
++			}
++
++			complete(&qcusb4->disconnect_acked);
++			dev_err(qcusb4->nhi.dev, "FW disconnect event: %u\n", *ev->params);
++			break;
++		case FW_MSG_SLEEP_READY:
++			complete(&qcusb4->sleep_ready);
++			dev_dbg(qcusb4->nhi.dev, "FW Sleep ready\n");
++			break;
++		case FW_MSG_TRIGGER:
++			if (!payload_size) {
++				dev_err(dev, "Malformed FW trigger event\n");
++				break;
++			}
++
++			unsigned int type = *ev->params;
++
++			switch (type) {
++			case WA_TRIGGER_USBAP_RXTERM:
++				int ret = qcusb4_usbap_rxterm_wa(qcusb4);
++
++				if (ret)
++					dev_err(dev, "Failed to execute RXTERM workaround\n");
++				break;
++			default:
++				dev_err(qcusb4->nhi.dev, "unknown firmware workaround %u\n",
++					*ev->params);
++				break;
++			}
++			break;
++		case FW_MSG_HOST_RESET:
++			if (!is_usb4v2(qcusb4))
++				break;
++
++			/* TODO: assert GCC_USB4_HRR_BCR for 100 us */
++			qcusb4_fw_cmd(qcusb4, FW_CMD_HRR_DONE, 0);
++			break;
++		case FW_MSG_CHAINED_HOTPLUG:
++		case FW_MSG_HSE_STATS:
++		case FW_MSG_FOM_STATS:
++			/* Ignore */
++			break;
++		default:
++			dev_notice(qcusb4->nhi.dev, "Unknown firmware message opcode 0x%x\n",
++				   ev->opcode);
++			break;
++		}
++
++		if (qcusb4->next_fw_ev_idx >= qcusb4->fw_ev_total_entry_num)
++			qcusb4->next_fw_ev_idx -= qcusb4->fw_ev_total_entry_num;
++	}
++
++	return IRQ_HANDLED;
++}
++
++#define rcdev_to_qcusb4(rcdev)	container_of(rcdev, struct qcom_usb4, rcdev)
++
++static int qcusb4_pcie_perst(struct qcom_usb4 *qcusb4, u32 request)
++{
++	void __iomem *reg = qcusb4->pcie_ap + PCIEAP_PERST;
++	u32 val;
++
++	writel(readl(reg) | request, reg);
++
++	return readl_poll_timeout(reg, val, !(val & request), 100,
++				  PCIEAP_PERST_TIMEOUT_US);
++}
++
++static void qcusb4_pcie_sync_rst_apply(struct qcom_usb4 *qcusb4)
++{
++	u32 val;
++
++	lockdep_assert_held(&qcusb4->rst_lock);
++
++	val = readl(qcusb4->pcie_cfg + PCIEAP_CONFIG_SYNC_RST);
++	if (qcusb4->pcie_rst_asserted)
++		val |= PCIEAP_SYNC_RST_PCIE;
++	else
++		val &= ~PCIEAP_SYNC_RST_PCIE;
++	writel(val, qcusb4->pcie_cfg + PCIEAP_CONFIG_SYNC_RST);
++
++	udelay(5);
++
++	if (is_usb4v2(qcusb4)) {
++		val = readl(qcusb4->pcie_ap + PCIEAP_TX_CFG);
++		val |= PCIEAP_TX_CFG_EN_FLUSH_MISSING_SOP;
++		writel(val, qcusb4->pcie_ap + PCIEAP_TX_CFG);
++	}
++}
++
++static void qcusb4_pcie_perst_apply(struct qcom_usb4 *qcusb4)
++{
++	lockdep_assert_held(&qcusb4->rst_lock);
++
++	qcusb4_pcie_perst(qcusb4, qcusb4->pcie_perst_asserted ?
++				       PCIEAP_PERST_ASSERT : PCIEAP_PERST_DEASSERT);
++}
++
++static int __qcusb4_pcie_sync_rst_set(struct qcom_usb4 *qcusb4, bool assert)
++{
++	guard(mutex)(&qcusb4->rst_lock);
++
++	qcusb4->pcie_rst_asserted = assert;
++
++	/*
++	 * The AP registers are unclocked while the router sleeps, and accessing them then
++	 * hard-resets the SoC. In that case the request is only recorded, and applied by
++	 * qcusb4_power_up() before the router is handed back.
++	 */
++	if (qcusb4->mmio_ok)
++		qcusb4_pcie_sync_rst_apply(qcusb4);
++
++	return 0;
++}
++
++static int __qcusb4_pcie_perst_set(struct qcom_usb4 *qcusb4, bool assert)
++{
++	guard(mutex)(&qcusb4->rst_lock);
++
++	qcusb4->pcie_perst_asserted = assert;
++
++	/* Same rule as the sync reset: only touch the registers while clocked. */
++	if (qcusb4->mmio_ok)
++		qcusb4_pcie_perst_apply(qcusb4);
++
++	return 0;
++}
++
++static int qcusb4_pcie_sync_rst_assert(struct reset_controller_dev *rcdev,
++				       unsigned long id)
++{
++	struct qcom_usb4 *qcusb4 = rcdev_to_qcusb4(rcdev);
++
++	switch (id) {
++	case QCOM_GLYMUR_USB4_PCIE_PIPE:
++		return __qcusb4_pcie_sync_rst_set(qcusb4, true);
++	case QCOM_GLYMUR_USB4_PCIE_PERST:
++		return __qcusb4_pcie_perst_set(qcusb4, true);
++	}
++
++	return -EINVAL;
++}
++
++static int qcusb4_pcie_sync_rst_deassert(struct reset_controller_dev *rcdev,
++					 unsigned long id)
++{
++	struct qcom_usb4 *qcusb4 = rcdev_to_qcusb4(rcdev);
++
++	switch (id) {
++	case QCOM_GLYMUR_USB4_PCIE_PIPE:
++		return __qcusb4_pcie_sync_rst_set(qcusb4, false);
++	case QCOM_GLYMUR_USB4_PCIE_PERST:
++		return __qcusb4_pcie_perst_set(qcusb4, false);
++	}
++
++	return -EINVAL;
++}
++
++static const struct reset_control_ops qcusb4_pcie_sync_rst_ops = {
++	.assert = qcusb4_pcie_sync_rst_assert,
++	.deassert = qcusb4_pcie_sync_rst_deassert,
++};
++
++static irqreturn_t qcom_usb4_pcie_ap_irq_handler(int irq, void *data)
++{
++	struct qcom_usb4 *qcusb4 = data;
++	u32 val;
++
++	val = readl(qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_STATUS);
++	writel(val, qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_CLEAR);
++
++	return IRQ_HANDLED;
++}
++
++static int qcom_usb4_get_mmio_regions(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	struct platform_device *pdev = to_platform_device(dev);
++	struct resource *res;
++
++	qcusb4->router_cs = devm_platform_ioremap_resource_byname(pdev, "router_cs");
++	if (IS_ERR(qcusb4->router_cs))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->router_cs),
++				     "Couldn't get router_cs region\n");
++
++	qcusb4->port_group = devm_platform_ioremap_resource_byname(pdev, "port_group");
++	if (IS_ERR(qcusb4->port_group))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->port_group),
++				     "Couldn't get port_group region\n");
++
++	qcusb4->pcie_cfg = devm_platform_ioremap_resource_byname(pdev, "pcie_cfg");
++	if (IS_ERR(qcusb4->pcie_cfg))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->pcie_cfg),
++				     "Couldn't get pcie_cfg region\n");
++
++	qcusb4->pcie_ap = devm_platform_ioremap_resource_byname(pdev, "pcie");
++	if (IS_ERR(qcusb4->pcie_ap))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->pcie_ap),
++				     "Couldn't get pcie region\n");
++
++	qcusb4->sideband = devm_platform_ioremap_resource_byname(pdev, "sideband");
++	if (IS_ERR(qcusb4->sideband))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->sideband),
++				     "Couldn't get sideband region\n");
++
++	qcusb4->usb_cfg = devm_platform_ioremap_resource_byname(pdev, "usb_cfg");
++	if (IS_ERR(qcusb4->usb_cfg))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->usb_cfg),
++				     "Couldn't get usb_cfg region\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "uc_ram");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "Couldn't get uc_ram region\n");
++
++	qcusb4->uc_ram = devm_ioremap_resource(dev, res);
++	if (IS_ERR(qcusb4->uc_ram))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->uc_ram),
++				     "Couldn't get uc_ram region\n");
++	qcusb4->uc_ram_size = resource_size(res);
++
++	qcusb4->router_cfg = devm_platform_ioremap_resource_byname(pdev, "router_cfg");
++	if (IS_ERR(qcusb4->router_cfg))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->router_cfg),
++				     "Couldn't get router_cfg region\n");
++
++	qcusb4->uc_per = devm_platform_ioremap_resource_byname(pdev, "uc_per");
++	if (IS_ERR(qcusb4->uc_per))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->uc_per),
++				     "Couldn't get uc_per region\n");
++
++	qcusb4->lane0_cs = devm_platform_ioremap_resource_byname(pdev, "lane0_cs");
++	if (IS_ERR(qcusb4->lane0_cs))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->lane0_cs),
++				     "Couldn't get lane0_cs region\n");
++
++	qcusb4->cfg = devm_platform_ioremap_resource_byname(pdev, "cfg");
++	if (IS_ERR(qcusb4->cfg))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->cfg),
++				     "Couldn't get cfg region\n");
++
++	qcusb4->tcsr_usb4_mode = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++								      "qcom,usb4-mode-sel",
++								      ARRAY_SIZE(qcusb4->tcsr_args),
++								      qcusb4->tcsr_args);
++	if (IS_ERR(qcusb4->tcsr_usb4_mode)) {
++		int ret = PTR_ERR(qcusb4->tcsr_usb4_mode);
++
++		dev_err(dev, "failed to lookup TCSR handle: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++#define USB_VID_QCOM		0x05c6
++static int qcom_usb4_setup_drom(struct qcom_usb4 *qcusb4)
++{
++	struct qcom_usb4_drom drom = { };
++	u32 uuid_hi, uuid_lo;
++
++	uuid_hi = FIELD_PREP(GENMASK(31, 16), USB_VID_QCOM) |
++		  FIELD_PREP(GENMASK(15, 0), (FIELD_GET(GENMASK(31, 28), qcusb4->chip_serial_no)));
++	uuid_lo = FIELD_PREP(GENMASK(31, 4), FIELD_GET(GENMASK(27, 0), qcusb4->chip_serial_no)) |
++		  FIELD_PREP(GENMASK(3, 0), qcusb4->instance_idx);
++
++	/* Set up the controller UUID */
++	writel(uuid_hi, qcusb4->router_cfg + ROUTER_CONFIG_CS_7);
++	writel(uuid_lo, qcusb4->router_cfg + ROUTER_CONFIG_CS_8);
++
++	/* Fill out the DROM */
++	drom.uuid = FIELD_PREP(GENMASK(63, 32), uuid_hi) |
++		    FIELD_PREP(GENMASK(31, 0), uuid_lo);
++
++	drom.tbt3.len = 0x67;
++	drom.tbt3.ver = 1;
++	drom.tbt3.vendor_id = 0x0328;
++
++	drom.dp0.len = 5;
++	drom.dp0.details.adapter_number = 6;
++	drom.dp0.details.disabled = 0;
++	drom.dp0.details.entry = 1;
++	drom.dp0.lane_adapter = 0;
++
++	drom.dp1.len = 5;
++	drom.dp1.details.adapter_number = 7;
++	drom.dp1.details.disabled = 0;
++	drom.dp1.details.entry = 1;
++	drom.dp1.lane_adapter = 0;
++
++	drom.lane0.len = 8;
++	drom.lane0.details.adapter_number = 2;
++	drom.lane0.details.disabled = 0;
++	drom.lane0.details.entry = 1;
++	drom.lane0.dual_lane = 0x80;
++	drom.lane0.secondary_adapter = 3;
++
++	drom.lane1.len = 8;
++	drom.lane1.details.adapter_number = 3;
++	drom.lane1.details.disabled = 0;
++	drom.lane1.details.entry = 1;
++	drom.lane1.dual_lane = 0x90;
++	drom.lane1.secondary_adapter = 2;
++
++	drom.pcie.len = 3;
++	drom.pcie.details.adapter_number = 4;
++	drom.pcie.details.disabled = 0;
++	drom.pcie.details.entry = 1;
++	drom.pcie.bus_func = 0;
++
++	drom.vendor.len = 0x1e;
++	drom.vendor.details.type = 1;
++	strscpy(drom.vendor.name, "Qualcomm Technologies, Inc.", sizeof(drom.vendor.name));
++
++	drom.model.len = 0x11;
++	drom.model.details.type = 2;
++	strscpy(drom.model.name, "Snapdragon 01A", sizeof(drom.model.name));
++
++	drom.tmu.len = 3;
++	drom.tmu.details.type = 8;
++	drom.tmu.mode = 6;
++
++	drom.product_descriptor.len = 0x0f;
++	drom.product_descriptor.details.type = 9;
++	drom.product_descriptor.usb_spec_ver = 0x410; /* USB4 v1.0 */
++	drom.product_descriptor.vendor_id = USB_VID_QCOM;
++	drom.product_descriptor.product_id = 0x0938;
++	drom.product_descriptor.tid = qcusb4->match_data->drom_tid;
++
++	/* Calculate some checksums */
++	drom.tbt3.crc32 = tb_crc32(&drom.tbt3.ver,
++				   sizeof(drom) - offsetof(struct qcom_usb4_drom, tbt3.ver));
++	drom.crc8 = tb_crc8((unsigned char *)&drom.uuid, 8);
++
++	/* Push it to the uC */
++	memcpy_toio(qcusb4->uc_ram + UC_RAM_DROM_OFFSET(qcusb4), &drom, sizeof(drom));
++
++	return 0;
++}
++
++static int qcom_usb4_load_firmware(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	const struct firmware *fw __free(firmware) = NULL;
++	const u8 *data, *end;
++	const char *firmware_name;
++	int ret;
++
++	ret = device_property_read_string(dev, "firmware-name", &firmware_name);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't read firmware-name\n");
++
++	ret = request_firmware_direct(&fw, firmware_name, dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't get firmware\n");
++
++	/*
++	 * The image is a sequence of { u32 offset; u32 size; u32 data[size]; } segments, with
++	 * the offset in bytes into the uC RAM and the size in dwords.
++	 */
++	data = fw->data;
++	end = fw->data + fw->size;
++
++	while (data < end) {
++		size_t seg_bytes, seg_end;
++		u32 offset, seg_size;
++
++		if (end - data < 2 * sizeof(u32))
++			return dev_err_probe(dev, -EINVAL, "Truncated firmware segment header\n");
++
++		offset = get_unaligned_le32(data);
++		seg_size = get_unaligned_le32(data + sizeof(u32));
++		data += 2 * sizeof(u32);
++
++		if (offset % sizeof(u32))
++			return dev_err_probe(dev, -EINVAL,
++					     "Firmware has a non-aligned segment, bailing out\n");
++
++		if (check_mul_overflow((size_t)seg_size, sizeof(u32), &seg_bytes) ||
++		    seg_bytes > end - data)
++			return dev_err_probe(dev, -EINVAL, "Segment references OOB data\n");
++
++		if (check_add_overflow((size_t)offset, seg_bytes, &seg_end) ||
++		    seg_end > qcusb4->uc_ram_size)
++			return dev_err_probe(dev, -EINVAL,
++					     "Firmware contains data outside uC RAM boundaries\n");
++
++		memcpy_toio(qcusb4->uc_ram + offset, data, seg_bytes);
++
++		data += seg_bytes;
++	}
++
++	return qcom_usb4_setup_drom(qcusb4);
++}
++
++static int qcusb4_tcsr_config(struct qcom_usb4 *qcusb4, bool usb4_mode)
++{
++	int ret;
++
++	ret = regmap_assign_bits(qcusb4->tcsr_usb4_mode,
++				 qcusb4->tcsr_args[0],
++				 BIT(qcusb4->tcsr_args[1]),
++				 usb4_mode);
++	if (ret < 0)
++		dev_err(qcusb4->nhi.dev, "failed to set USB4_MODE: %d\n", ret);
++
++	return ret;
++}
++
++static int qcusb4_clks_enable(struct qcom_usb4 *qcusb4)
++{
++	int ret;
++
++	ret = clk_bulk_prepare_enable(NUM_CLKS, qcusb4->clks);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(qcusb4->hrr_clk);
++	if (ret)
++		clk_bulk_disable_unprepare(NUM_CLKS, qcusb4->clks);
++
++	return ret;
++}
++
++static void qcusb4_clks_disable(struct qcom_usb4 *qcusb4)
++{
++	clk_disable_unprepare(qcusb4->hrr_clk);
++	clk_bulk_disable_unprepare(NUM_CLKS, qcusb4->clks);
++}
++
++static void qcusb4_restore_router_state(struct qcom_usb4 *qcusb4)
++{
++	/* Spec 4.5.2 - Restore the non-persistent registers */
++	u32 router_cs_1 = readl(qcusb4->router_cs + ROUTER_CS_CS_1);
++	u32 router_cs_5 = readl(qcusb4->router_cs + ROUTER_CS_CS_5);
++	u32 lane0_cs_19 = readl(qcusb4->lane0_cs + LANEn_CS_CS_19(qcusb4));
++	u32 val;
++
++	FIELD_MODIFY(ROUTER_CS_1_UA, &router_cs_1,
++		     FIELD_GET(ROUTER_CS_1_UA, qcusb4->router_cs_1_val));
++
++	FIELD_MODIFY(ROUTER_CS_5_WOU, &router_cs_5,
++		     FIELD_GET(ROUTER_CS_5_WOU, qcusb4->router_cs_5_val));
++	FIELD_MODIFY(ROUTER_CS_5_WOP, &router_cs_5,
++		     FIELD_GET(ROUTER_CS_5_WOP, qcusb4->router_cs_5_val));
++
++	FIELD_MODIFY(PORT_CS_19_WOID, &lane0_cs_19,
++		     FIELD_GET(PORT_CS_19_WOID, qcusb4->lane0_cs_19_val));
++	FIELD_MODIFY(PORT_CS_19_WOD, &lane0_cs_19,
++		     FIELD_GET(PORT_CS_19_WOD, qcusb4->lane0_cs_19_val));
++	FIELD_MODIFY(PORT_CS_19_WOC, &lane0_cs_19,
++		     FIELD_GET(PORT_CS_19_WOC, qcusb4->lane0_cs_19_val));
++	FIELD_MODIFY(PORT_CS_19_PID, &lane0_cs_19,
++		     FIELD_GET(PORT_CS_19_PID, qcusb4->lane0_cs_19_val));
++	FIELD_MODIFY(PORT_CS_19_PC, &lane0_cs_19,
++		     FIELD_GET(PORT_CS_19_PC, qcusb4->lane0_cs_19_val));
++
++	writel(router_cs_1, qcusb4->router_cs + ROUTER_CS_CS_1);
++	writel(router_cs_5, qcusb4->router_cs + ROUTER_CS_CS_5);
++	writel(lane0_cs_19, qcusb4->lane0_cs + LANEn_CS_CS_19(qcusb4));
++
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_RXTERM_BACKDOOR_CTRL);
++	FIELD_MODIFY(RXTERM_RX_TERM, &val, qcusb4->last_lfps_state);
++	writel(val, qcusb4->usb_cfg + USBAP_CFG_RXTERM_BACKDOOR_CTRL);
++}
++
++static int qcusb4_prepare_phy(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	int ret;
++
++	ret = qcusb4_tcsr_config(qcusb4, true);
++	if (ret)
++		return ret;
++
++	/* Instruct the USB3 adapter to enter USB4 mode */
++	writel(BIT(0), qcusb4->usb_cfg + USBAP_CFG_USB4_MODE);
++
++	ret = phy_init(qcusb4->phy);
++	if (ret) {
++		dev_err(dev, "PHY init failed: %d\n", ret);
++		goto err_tcsr;
++	}
++
++	ret = phy_power_on(qcusb4->phy);
++	if (ret) {
++		dev_err(dev, "PHY power on failed: %d\n", ret);
++		goto err_phy_exit;
++	}
++
++	ret = qcusb4_select_rx_clock_source(qcusb4, true);
++	if (ret)
++		goto err_phy_off;
++
++	return 0;
++
++err_phy_off:
++	phy_power_off(qcusb4->phy);
++err_phy_exit:
++	phy_exit(qcusb4->phy);
++err_tcsr:
++	qcusb4_tcsr_config(qcusb4, false);
++
++	return ret;
++}
++
++/* Take the PHY over from USB3/DP. The router must be up (IDLE or waking up) */
++static int qcusb4_acquire_phy(struct qcom_usb4 *qcusb4, const struct qcusb4_link_req *req)
++{
++	int ret;
++
++	ret = phy_set_mode_ext(qcusb4->phy, PHY_MODE_TBT, req->phy_submode);
++	if (ret) {
++		dev_err(qcusb4->nhi.dev, "PHY set_mode failed: %d\n", ret);
++		return ret;
++	}
++
++	return qcusb4_prepare_phy(qcusb4);
++}
++
++/* Hand the PHY back, allowing a USB3(+DP)-native mode switch. The router stays up on XO */
++static void qcusb4_release_phy(struct qcom_usb4 *qcusb4)
++{
++	qcusb4_select_rx_clock_source(qcusb4, false);
++
++	phy_power_off(qcusb4->phy);
++
++	/*
++	 * phy_exit() brings the PHY up in USB3 mode, which times out with the TCSR still routing
++	 * it to the router. Switch it over the same way qcusb4_enter_sleep() does.
++	 */
++	qcusb4_tcsr_config(qcusb4, false);
++
++	phy_exit(qcusb4->phy);
++}
++
++static void qcusb4_clear_router_ready(struct qcom_usb4 *qcusb4)
++{
++	u32 val;
++
++	val = readl(qcusb4->router_cfg + ROUTER_CONFIG_CS_6);
++	writel(val & ~CS_6_ROUTER_READY, qcusb4->router_cfg + ROUTER_CONFIG_CS_6);
++	/* Ensure we don't lose the race against the actual "ready" write from uC FW.. */
++	readl(qcusb4->router_cfg + ROUTER_CONFIG_CS_6);
++}
++
++static int qcusb4_usb3_adapter_reset(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	int ret;
++
++	writel(RST_USB3_RST, qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++	usleep_range(1000, 1100);
++
++	ret = reset_control_assert(qcusb4->usb_pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't assert usb_pipe reset\n");
++	usleep_range(1000, 1100);
++
++	/* Ensure the USB3 controller receives phyStatus from the adapter */
++	writel(PHYSTATUS_EN_EN, qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++
++	ret = reset_control_deassert(qcusb4->usb_pipe_reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't deassert usb_pipe reset\n");
++
++	writel(0, qcusb4->usb_cfg + USBAP_CFG_SYNC_RST_USB3);
++	usleep_range(1000, 1100);
++
++	return 0;
++}
++
++/* Cold-boot-only configuration, the uC RAM and these registers are retained across sleep */
++static int qcusb4_router_cold_init(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	u32 val;
++	int ret;
++
++	/* Disable sideband TX (may take some attempts..) */
++	for (int i = 10; i > 0; i--) {
++		val = readl(qcusb4->sideband + SIDEBAND_TX_CTRL);
++		writel(val & ~SB_TX_CTRL_TX_ENABLE, qcusb4->sideband + SIDEBAND_TX_CTRL);
++
++		val = readl(qcusb4->sideband + SIDEBAND_TX_CTRL);
++		if (!(val & SB_TX_CTRL_TX_ENABLE))
++			break;
++
++		udelay(1);
++	}
++	fsleep(10 * USEC_PER_MSEC);
++
++	/* This also sets up the UUID and the DROM */
++	ret = qcom_usb4_load_firmware(qcusb4);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't load USB4 firmware\n");
++
++	/* Disable all CLx low power states */
++	val = readl(qcusb4->port_group + PORT_GROUP_LANE_CFG);
++	val &= ~LANE_CFG_CLx_SUPPORT(qcusb4);
++	writel(val, qcusb4->port_group + PORT_GROUP_LANE_CFG);
++
++	/* Credit allocation fixup */
++	val = readl(qcusb4->port_group + PORT_GROUP_FCM_2_CFG);
++	writel(val & ~FCM_2_CFG_DIS_ANY_HOPID, qcusb4->port_group + PORT_GROUP_FCM_2_CFG);
++
++	return 0;
++}
++
++/*
++ * The one bring-up sequence, shared between probe (@cold, from OFF) and sleep exit (from ASLEEP).
++ * @link: whether the PHY is ours, i.e. ASLEEP was entered from LINK. Leaves the router running
++ * with the uC accepting commands, the caller sets the resulting state.
++ */
++static int qcusb4_power_up(struct qcom_usb4 *qcusb4, bool cold, bool link)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	u32 val;
++	int ret;
++
++	/* The master clock runs at 19.2 MHz OOTB, give it some more. */
++	ret = dev_pm_opp_set_level(dev, 3);
++	if (ret)
++		return ret;
++
++	if (cold) {
++		/* Make sure the misc resets are released before the clocks come up */
++		ret = reset_control_bulk_deassert(NUM_MISC_RESETS, qcusb4->misc_resets);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't deassert misc resets\n");
++			goto err_drop_opp;
++		}
++	}
++
++	if (link) {
++		ret = qcusb4_tcsr_config(qcusb4, true);
++		if (ret)
++			goto err_drop_opp;
++	}
++
++	ret = qcusb4_clks_enable(qcusb4);
++	if (ret) {
++		dev_err_probe(dev, ret, "Couldn't enable clocks\n");
++		goto err_tcsr;
++	}
++
++	ret = clk_bulk_prepare_enable(NUM_MUX_CLKS, qcusb4->mux_clks);
++	if (ret) {
++		dev_err_probe(dev, ret, "Couldn't enable mux clocks\n");
++		goto err_clks;
++	}
++
++	if (cold) {
++		/* The PHY isn't running yet */
++		ret = qcusb4_select_rx_clock_source(qcusb4, false);
++		if (ret)
++			goto err_mux_clks;
++	}
++
++	/*
++	 * Un-clamp the PHY I/Os first. The PHY itself keeps its configuration across sleep
++	 * and is not reprogrammed.
++	 */
++	if (link) {
++		ret = phy_power_on(qcusb4->phy);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't power on the PHY\n");
++			goto err_mux_clks;
++		}
++	}
++
++	if (cold) {
++		ret = reset_control_assert(qcusb4->core_reset);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't assert core reset\n");
++			goto err_phy;
++		}
++
++		usleep_range(100, 200);
++
++		ret = reset_control_deassert(qcusb4->core_reset);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't deassert core reset\n");
++			goto err_phy;
++		}
++
++		ret = pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_active);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't set pinctrl active state\n");
++			goto err_phy;
++		}
++	} else {
++		ret = reset_control_bulk_assert(NUM_MISC_RESETS, qcusb4->misc_resets);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't assert misc resets\n");
++			goto err_phy;
++		}
++
++		usleep_range(100, 200);
++
++		ret = reset_control_bulk_deassert(NUM_MISC_RESETS, qcusb4->misc_resets);
++		if (ret) {
++			dev_err_probe(dev, ret, "Couldn't deassert misc resets\n");
++			goto err_phy;
++		}
++
++		if (link) {
++			ret = qcusb4_select_rx_clock_source(qcusb4, true);
++			if (ret)
++				goto err_phy;
++		}
++	}
++
++	ret = qcusb4_usb3_adapter_reset(qcusb4);
++	if (ret)
++		goto err_pinctrl;
++
++	scoped_guard(mutex, &qcusb4->rst_lock) {
++		qcusb4->mmio_ok = true;
++
++		/* Apply whatever the PCIe controller asked for while the router was asleep */
++		if (!cold) {
++			qcusb4_pcie_sync_rst_apply(qcusb4);
++			qcusb4_pcie_perst_apply(qcusb4);
++		}
++	}
++
++	if (cold) {
++		ret = qcusb4_router_cold_init(qcusb4);
++		if (ret)
++			goto err_mmio;
++	}
++
++	qcusb4_clear_router_ready(qcusb4);
++
++	/* Enable the uC */
++	val = readl(qcusb4->uc_per + UC_PER_CONTROL);
++	writel(val | PER_CONTROL_UC_ENABLE, qcusb4->uc_per + UC_PER_CONTROL);
++
++	ret = readl_poll_timeout(qcusb4->uc_per, val, (val & BIT(3)), 100, 100 * USEC_PER_MSEC);
++	if (ret) {
++		val = readl(qcusb4->uc_per);
++		dev_err_probe(dev, ret, "USB4 uC failed to initialize: 0x%08x\n", val);
++		goto err_uc;
++	}
++
++	ret = readl_poll_timeout(qcusb4->router_cfg + ROUTER_CONFIG_CS_6, val,
++				 val & CS_6_ROUTER_READY, 5 * USEC_PER_MSEC,
++				 USEC_PER_SEC);
++	if (ret) {
++		val = readl(qcusb4->router_cfg + ROUTER_CONFIG_CS_6);
++		dev_err_probe(dev, ret, "USB4 router failed to initialize: 0x%08x\n", val);
++		goto err_uc;
++	}
++
++	enable_irq(qcusb4->fw_ev_irq);
++
++	/* Unmask the firmware interrupt */
++	val = readl(qcusb4->uc_per + UC_PER_FW_INT_MASK);
++	writel(val | PER_FW_INT_MASK_FW_INT, qcusb4->uc_per + UC_PER_FW_INT_MASK);
++
++	/* Unmask PCIe AP interrupts */
++	val = readl(qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_MASK);
++	writel(val | PCIEAP_IRQ_PE_DEASSERT | PCIEAP_IRQ_PE_ASSERT,
++	       qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_MASK);
++
++	enable_irq(qcusb4->pcieap_irq);
++
++	scoped_guard(mutex, &qcusb4->uc_cmd_lock)
++		qcusb4->uc_online = true;
++
++	qcusb4_fw_cmd(qcusb4, FW_CMD_LIMIT_LOGLEVEL, LOG_LEVEL_WARN);
++
++	return 0;
++
++err_uc:
++	val = readl(qcusb4->uc_per + UC_PER_CONTROL);
++	writel(val & ~PER_CONTROL_UC_ENABLE, qcusb4->uc_per + UC_PER_CONTROL);
++err_mmio:
++	scoped_guard(mutex, &qcusb4->rst_lock)
++		qcusb4->mmio_ok = false;
++err_pinctrl:
++	if (cold)
++		pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_inactive);
++err_phy:
++	/* Keep the PHY refcounts balanced for the next resume attempt or remove */
++	if (link)
++		phy_power_off(qcusb4->phy);
++err_mux_clks:
++	clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
++err_clks:
++	qcusb4_clks_disable(qcusb4);
++err_tcsr:
++	if (link)
++		qcusb4_tcsr_config(qcusb4, false);
++err_drop_opp:
++	dev_pm_opp_set_opp(dev, NULL);
++
++	return ret;
++}
++
++static void qcusb4_pcie_stop(struct qcom_usb4 *qcusb4);
++
++/* Stop the uC and the IRQs that talk to it, the router stays clocked */
++static void qcusb4_halt_uc(struct qcom_usb4 *qcusb4)
++{
++	u32 val;
++
++	disable_irq(qcusb4->pcieap_irq);
++	disable_irq(qcusb4->fw_ev_irq);
++
++	/* Mask the firmware interrupt */
++	val = readl(qcusb4->uc_per + UC_PER_FW_INT_MASK);
++	writel(val & ~PER_FW_INT_MASK_FW_INT, qcusb4->uc_per + UC_PER_FW_INT_MASK);
++
++	/* Disable the uC */
++	val = readl(qcusb4->uc_per + UC_PER_CONTROL);
++	writel(val & ~PER_CONTROL_UC_ENABLE, qcusb4->uc_per + UC_PER_CONTROL);
++}
++
++/* IDLE/LINK -> OFF, for remove and the probe error path */
++static void qcusb4_power_off(struct qcom_usb4 *qcusb4)
++{
++	lockdep_assert_held(&qcusb4->state_lock);
++
++	if (WARN_ON(qcusb4->current_state != QCUSB4_IDLE && qcusb4->current_state != QCUSB4_LINK))
++		return;
++
++	/* The tunnelled root complex uses router registers until it is gone. */
++	qcusb4_pcie_stop(qcusb4);
++
++	scoped_guard(mutex, &qcusb4->uc_cmd_lock)
++		qcusb4->uc_online = false;
++
++	scoped_guard(mutex, &qcusb4->rst_lock)
++		qcusb4->mmio_ok = false;
++
++	qcusb4_halt_uc(qcusb4);
++
++	if (qcusb4->current_state == QCUSB4_LINK) {
++		qcusb4_select_rx_clock_source(qcusb4, false);
++		phy_power_off(qcusb4->phy);
++	}
++
++	/*
++	 * The SYS, DP and HRR clocks are sourced from the PHY, so they can only halt as long as it
++	 * hasn't been handed back. phy_exit() in turn needs the TCSR switched over, see
++	 * qcusb4_release_phy().
++	 */
++	clk_disable_unprepare(qcusb4->hrr_clk);
++	clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
++
++	if (qcusb4->current_state == QCUSB4_LINK) {
++		qcusb4_tcsr_config(qcusb4, false);
++		phy_exit(qcusb4->phy);
++	}
++
++	clk_bulk_disable_unprepare(NUM_CLKS, qcusb4->clks);
++
++	pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_inactive);
++
++	dev_pm_opp_set_opp(qcusb4->nhi.dev, NULL);
++
++	qcusb4->current_state = QCUSB4_OFF;
++}
++
++static u32 qcusb4_begin_hse_args(struct qcom_usb4 *qcusb4, const struct qcusb4_link_req *req)
++{
++	u32 args = 0;
++
++	if (req->phy_submode == PHY_SUBMODE_USB4)
++		args |= BIT(0);
++
++	if (req->orientation == TYPEC_ORIENTATION_REVERSE)
++		args |= BIT(1);
++
++	/* TODO: do not set this bit if an onboard retimer (such as PS883x) is absent */
++	args |= BIT(2);
++
++	if (req->active_cable)
++		args |= BIT(3);
++
++	if (req->cable_legacy_tbt3)
++		args |= BIT(4);
++
++	if (req->cable_max_gen >= EUDO_CABLE_SPEED_USB4_GEN3)
++		args |= FIELD_PREP(GENMASK(6, 5), req->cable_max_gen - EUDO_CABLE_SPEED_USB4_GEN2);
++
++	return args;
++}
++
++/* Kick off link establishment, the PHY must already be ours */
++static int qcusb4_begin_hse(struct qcom_usb4 *qcusb4, const struct qcusb4_link_req *req)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	u64 tx_eq_presets;
++	int ret;
++
++	/* Choose which PHY presets to offer during link establishment */
++	if (device_property_read_u64(dev, "tx-equalization-presets", &tx_eq_presets))
++		tx_eq_presets = PHY_PRESETS_DEFAULT;
++
++	ret = qcusb4_fw_cmd(qcusb4, FW_CMD_ENABLE_PHY_PRESETS,
++			    FIELD_GET(GENMASK(23, 0), tx_eq_presets));
++	if (ret)
++		return ret;
++
++	if (is_usb4v2(qcusb4)) {
++		ret = qcusb4_fw_cmd(qcusb4, FW_CMD_ENABLE_PHY_PRESETS_MSB,
++				    FIELD_GET(GENMASK(41, 24), tx_eq_presets));
++		if (ret)
++			return ret;
++	}
++
++	return qcusb4_fw_cmd(qcusb4, FW_CMD_BEGIN_HSE, qcusb4_begin_hse_args(qcusb4, req));
++}
++
++/* Called with @pcie_lock held. */
++static void qcusb4_pcie_down(struct qcom_usb4 *qcusb4)
++{
++	struct platform_device *pdev = qcusb4->pcie_pdev;
++
++	if (!pdev)
++		return;
++	/* Cleared first: this unbind is not one for the notifier to act on. */
++	qcusb4->pcie_pdev = NULL;
++	of_platform_device_destroy(&pdev->dev, NULL);
++}
++
++static void qcusb4_pcie_work(struct work_struct *work)
++{
++	struct qcom_usb4 *qcusb4 = container_of(to_delayed_work(work),
++						struct qcom_usb4, pcie_work);
++	struct device *dev = qcusb4->nhi.dev;
++
++	guard(mutex)(&qcusb4->pcie_lock);
++
++	if (!qcusb4->pcie_link) {
++		qcusb4_pcie_down(qcusb4);
++		qcusb4->pcie_attempts = 0;
++		return;
++	}
++
++	if (qcusb4->pcie_pdev && !device_is_bound(&qcusb4->pcie_pdev->dev))
++		qcusb4_pcie_down(qcusb4);
++	if (qcusb4->pcie_pdev)
++		return;
++
++	qcusb4->pcie_pdev = of_platform_device_create(qcusb4->pcie_np, NULL, dev);
++	if (qcusb4->pcie_pdev && device_is_bound(&qcusb4->pcie_pdev->dev)) {
++		qcusb4->pcie_attempts = 0;
++		return;
++	}
++
++	/* No tunnel at the root port yet, or a resource was missing: retry. */
++	qcusb4_pcie_down(qcusb4);
++	if (++qcusb4->pcie_attempts < QCOM_USB4_PCIE_START_ATTEMPTS)
++		queue_delayed_work(system_long_wq, &qcusb4->pcie_work,
++				   msecs_to_jiffies(QCOM_USB4_PCIE_RETRY_MS));
++	else
++		dev_err(dev, "tunnelled PCIe root complex did not start\n");
++}
++
++/* The root complex's driver let go by itself: its link was lost. */
++static int qcusb4_pcie_unbound(struct notifier_block *nb, unsigned long action,
++			       void *data)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nb, struct qcom_usb4, pcie_nb);
++	struct platform_device *pdev = READ_ONCE(qcusb4->pcie_pdev);
++
++	if (action == BUS_NOTIFY_UNBOUND_DRIVER && pdev && data == &pdev->dev)
++		mod_delayed_work(system_long_wq, &qcusb4->pcie_work, 0);
++	return NOTIFY_DONE;
++}
++
++/* A USB4 link is up: the router may carry a PCIe tunnel now. */
++static void qcusb4_pcie_start(struct qcom_usb4 *qcusb4)
++{
++	if (!qcusb4->pcie_np)
++		return;
++	mutex_lock(&qcusb4->pcie_lock);
++	qcusb4->pcie_link = true;
++	qcusb4->pcie_attempts = 0;
++	mutex_unlock(&qcusb4->pcie_lock);
++	mod_delayed_work(system_long_wq, &qcusb4->pcie_work, 0);
++}
++
++/*
++ * Before the link goes or the router sleeps: the root complex uses router
++ * registers, so it is removed here and now rather than from the work.
++ */
++static void qcusb4_pcie_stop(struct qcom_usb4 *qcusb4)
++{
++	if (!qcusb4->pcie_np)
++		return;
++	mutex_lock(&qcusb4->pcie_lock);
++	qcusb4->pcie_link = false;
++	mutex_unlock(&qcusb4->pcie_lock);
++	cancel_delayed_work_sync(&qcusb4->pcie_work);
++	mutex_lock(&qcusb4->pcie_lock);
++	qcusb4_pcie_down(qcusb4);
++	qcusb4->pcie_attempts = 0;
++	mutex_unlock(&qcusb4->pcie_lock);
++	/* The root complex unbinding by itself just before queued it again. */
++	cancel_delayed_work_sync(&qcusb4->pcie_work);
++}
++
++static void qcusb4_pcie_put_node(void *np)
++{
++	of_node_put(np);
++}
++
++static void qcusb4_pcie_unregister_nb(void *nb)
++{
++	bus_unregister_notifier(&platform_bus_type, nb);
++}
++
++static int qcusb4_pcie_init(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	int ret;
++
++	mutex_init(&qcusb4->pcie_lock);
++	INIT_DELAYED_WORK(&qcusb4->pcie_work, qcusb4_pcie_work);
++
++	if (of_machine_is_compatible("medion,sprchrgd14s1")) {
++		struct device_node *rc, *port, *smmu;
++		u32 phandle;
++		bool mapped;
++
++		rc = of_get_compatible_child(dev->of_node, "qcom,x1e80100-pcie-usb4");
++		if (!rc) {
++			dev_info(dev, "NM14 PCIe blocked: no host node\n");
++			return 0;
++		}
++		port = of_get_child_by_name(rc, "pcie");
++		mapped = !of_property_read_u32_index(rc, "iommu-map", 1, &phandle);
++		smmu = mapped ? of_find_node_by_phandle(phandle) : NULL;
++		dev_info(dev, "NM14 PCIe blocked: rc=%d external=%d map=%d smmu_available=%d msi_map=%d\n",
++			 of_device_is_available(rc),
++			 port && of_property_read_bool(port, "external-facing"),
++			 mapped, smmu && of_device_is_available(smmu),
++			 of_property_present(rc, "msi-map"));
++		of_node_put(smmu);
++		of_node_put(port);
++		of_node_put(rc);
++		return 0;
++	}
++
++	qcusb4->pcie_np = of_get_compatible_child(dev->of_node, "qcom,glymur-pcie-usb4");
++	if (!qcusb4->pcie_np)
++		qcusb4->pcie_np = of_get_compatible_child(dev->of_node,
++							  "qcom,x1e80100-pcie-usb4");
++	if (qcusb4->pcie_np && !of_device_is_available(qcusb4->pcie_np)) {
++		of_node_put(qcusb4->pcie_np);
++		qcusb4->pcie_np = NULL;
++	}
++	if (!qcusb4->pcie_np)
++		return 0;
++	ret = devm_add_action_or_reset(dev, qcusb4_pcie_put_node, qcusb4->pcie_np);
++	if (ret) {
++		qcusb4->pcie_np = NULL;
++		return ret;
++	}
++
++	qcusb4->pcie_nb.notifier_call = qcusb4_pcie_unbound;
++	ret = bus_register_notifier(&platform_bus_type, &qcusb4->pcie_nb);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(dev, qcusb4_pcie_unregister_nb, &qcusb4->pcie_nb);
++}
++
++static int qcusb4_idle_to_link(struct qcom_usb4 *qcusb4, const struct qcusb4_link_req *req)
++{
++	int ret;
++
++	lockdep_assert_held(&qcusb4->state_lock);
++
++	ret = qcusb4_acquire_phy(qcusb4, req);
++	if (ret)
++		return ret;
++
++	ret = qcusb4_begin_hse(qcusb4, req);
++	if (ret) {
++		qcusb4_release_phy(qcusb4);
++		return ret;
++	}
++
++	qcusb4->link = *req;
++	qcusb4->link_fw_gone = false;
++	qcusb4->current_state = QCUSB4_LINK;
++
++	/* With a USB4 link up the router may carry a PCIe tunnel. */
++	qcusb4_pcie_start(qcusb4);
++
++	return 0;
++}
++
++/* IDLE/LINK -> ASLEEP. Returns -EBUSY with the router still up if the FW won't go to sleep */
++static int qcusb4_enter_sleep(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	bool acked;
++	int ret;
++	u32 val;
++
++	lockdep_assert_held(&qcusb4->state_lock);
++
++	if (qcusb4->current_state == QCUSB4_ASLEEP)
++		return 0;
++
++	if (WARN_ON(qcusb4->current_state == QCUSB4_OFF))
++		return -EINVAL;
++
++	if (!wait_for_completion_timeout(&qcusb4->sleep_ready, msecs_to_jiffies(500))) {
++		dev_err(dev, "Router firmware didn't ack sleep readiness in time\n");
++		return -EBUSY;
++	}
++
++	/* Spec 4.5.2 - Save some non-persistent registers */
++	qcusb4->router_cs_1_val = readl(qcusb4->router_cs + ROUTER_CS_CS_1);
++	qcusb4->router_cs_5_val = readl(qcusb4->router_cs + ROUTER_CS_CS_5);
++	qcusb4->lane0_cs_19_val = readl(qcusb4->lane0_cs + LANEn_CS_CS_19(qcusb4));
++
++	/* Qualcomm-specific */
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_RXTERM_BACKDOOR_STS);
++	qcusb4->last_lfps_state = FIELD_GET(RXTERM_RX_TERM, val);
++
++	/* Mask phyStatus coming from USB3AP to the USB3 controller */
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++	writel(val & ~PHYSTATUS_EN_EN, qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++
++	scoped_guard(mutex, &qcusb4->uc_cmd_lock) {
++		reinit_completion(&qcusb4->sleep_acked);
++
++		ret = __qcusb4_fw_cmd(qcusb4, FW_CMD_COMPLETE_SLEEP, 0);
++		/* With a lot of printing, this may seemingly time out */
++		if (ret != -EAGAIN)
++			qcusb4->uc_online = false;
++	}
++	if (ret == -EAGAIN)
++		goto err_unmask;
++
++	acked = wait_for_completion_timeout(&qcusb4->sleep_acked, msecs_to_jiffies(3000));
++	if (!acked) {
++		/* The ack may still be queued up behind other FW events in the IRQ thread */
++		synchronize_irq(qcusb4->fw_ev_irq);
++		acked = try_wait_for_completion(&qcusb4->sleep_acked);
++	}
++
++	if (!acked) {
++		dev_err(dev, "Router firmware didn't ack sleep entry in time, STATUS=0x%08x\n",
++			readl(qcusb4->uc_per));
++
++		/*
++		 * Powering anything off now is what takes the platform down. Nothing has been
++		 * yet, so ask the FW to resume and fail the suspend instead.
++		 */
++		scoped_guard(mutex, &qcusb4->uc_cmd_lock) {
++			qcusb4->uc_online = true;
++			__qcusb4_fw_cmd(qcusb4, FW_CMD_WAKEUP, WAKEUP_REASON_SYSTEM);
++		}
++
++		ret = -EBUSY;
++		goto err_unmask;
++	}
++
++	scoped_guard(mutex, &qcusb4->rst_lock)
++		qcusb4->mmio_ok = false;
++
++	/*
++	 * Also keeps events from arriving after the clocks are disabled. The PCIe AP IRQ is
++	 * NO_SUSPEND and could otherwise fire on wake.
++	 */
++	qcusb4_halt_uc(qcusb4);
++
++	/*
++	 * The router is already down at this point and can't be brought back without a full
++	 * power_up, so carry on with the teardown even if the below fails.
++	 */
++	ret = qcusb4_select_rx_clock_source(qcusb4, false);
++	if (ret)
++		dev_warn(dev, "Couldn't move the RX clocks to XO: %d\n", ret);
++
++	/* The PHY stays initialized (and ours) across sleep, only its I/Os get clamped */
++	if (qcusb4->current_state == QCUSB4_LINK)
++		phy_power_off(qcusb4->phy);
++
++	/*
++	 * Release mux clocks (19.2 MHz bi_tcxo XO votes) and OPP interconnect
++	 * votes (DDR sleep-set bandwidth + CX performance state) while asleep
++	 * so RPMh can enter DDR self-refresh, CXSD, and AOSD during s2idle.
++	 */
++	clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
++
++	ret = qcusb4_tcsr_config(qcusb4, false);
++	if (ret)
++		dev_warn(dev, "Couldn't switch the TCSR to sleep config: %d\n", ret);
++
++	qcusb4_clks_disable(qcusb4);
++	dev_pm_opp_set_opp(dev, NULL);
++
++	qcusb4->sleep_from = qcusb4->current_state;
++	qcusb4->current_state = QCUSB4_ASLEEP;
++
++	return 0;
++
++err_unmask:
++	val = readl(qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++	writel(val | PHYSTATUS_EN_EN, qcusb4->usb_cfg + USBAP_CFG_PHYSTATUS_EN);
++
++	return ret;
++}
++
++static struct qcusb4_link_req qcusb4_get_desired_state(struct qcom_usb4 *qcusb4)
++{
++	guard(mutex)(&qcusb4->typec_lock);
++
++	return qcusb4->desired_state;
++}
++
++/*
++ * ASLEEP/OFF -> IDLE. A FW woken up from sleep goes for the PHY it had, or for a cable plugged in
++ * meanwhile, and doing so without a PHY set up for it takes the SoC down. Have it start over
++ * without a PHY instead, same as on probe.
++ */
++static int qcusb4_restart_cold(struct qcom_usb4 *qcusb4)
++{
++	int ret;
++
++	if (qcusb4->current_state == QCUSB4_ASLEEP) {
++		pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_inactive);
++		qcusb4->current_state = QCUSB4_OFF;
++	}
++
++	/* The reloaded FW sets its event ring up from scratch */
++	qcusb4->fw_ev_rb_base = NULL;
++
++	ret = qcusb4_power_up(qcusb4, true, false);
++	if (ret)
++		return ret;
++
++	qcusb4->current_state = QCUSB4_IDLE;
++
++	return 0;
++}
++
++#define SLEEP_EXIT_CL0_MAX_RETRIES	500
++/* ASLEEP/OFF -> IDLE/LINK, the router is register-accessible afterwards unless this fails */
++static int qcusb4_exit_sleep(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	struct qcusb4_link_req req;
++	u8 wakeup_reason;
++	int ret;
++	u32 val;
++
++	lockdep_assert_held(&qcusb4->state_lock);
++
++	if (qcusb4->current_state != QCUSB4_ASLEEP && qcusb4->current_state != QCUSB4_OFF)
++		return 0;
++
++	/*
++	 * Without a PHY, a cable plugged in during sleep can't be woken up into: the Type-C side
++	 * may not even have reported it yet (it resumes later). Leave the link to the reconcile
++	 * work instead. A previously failed restart (OFF) is retried here as well.
++	 */
++	if (qcusb4->current_state == QCUSB4_OFF || qcusb4->sleep_from == QCUSB4_IDLE)
++		return qcusb4_restart_cold(qcusb4);
++
++	req = qcusb4_get_desired_state(qcusb4);
++
++	ret = qcusb4_power_up(qcusb4, false, true);
++	if (ret)
++		return ret;
++
++	val = readl(qcusb4->lane0_cs + LANEn_CS_CS_18(qcusb4));
++
++	if (val & PORT_CS_18_WOCS)
++		wakeup_reason = WAKEUP_REASON_CBL_CON;
++	else if (val & PORT_CS_18_WODS)
++		wakeup_reason = WAKEUP_REASON_CBL_DIS;
++	else if (val & (PORT_CS_18_WOU4S | PORT_CS_18_WOIDS))
++		wakeup_reason = WAKEUP_REASON_DEVICE;
++	else
++		wakeup_reason = WAKEUP_REASON_SYSTEM;
++
++	/* Unplugged while asleep, don't have the FW run a handshake on a dead link */
++	if (!req.usb4)
++		wakeup_reason = WAKEUP_REASON_CBL_DIS;
++
++	qcusb4_restore_router_state(qcusb4);
++
++	ret = qcusb4_fw_cmd(qcusb4, FW_CMD_WAKEUP, wakeup_reason);
++	if (ret)
++		dev_warn(dev, "Couldn't send WAKEUP: %d\n", ret);
++
++	if (wakeup_reason != WAKEUP_REASON_CBL_DIS) {
++		/* Poll for CL0 entry as the uC carries out its resume */
++		for (int retries = 1; retries <= SLEEP_EXIT_CL0_MAX_RETRIES; retries++) {
++			val = readl(qcusb4->lane0_cs + LANEn_CS_CS_1(qcusb4));
++
++			if (FIELD_GET(LANEn_CS_CS_1_ADAPTER_STATE, val) == TB_PORT_UP)
++				break;
++
++			/* The cable might be unplugged unexpectedly */
++			if (!qcusb4_get_desired_state(qcusb4).usb4)
++				break;
++
++			fsleep(10 * USEC_PER_MSEC);
++
++			if (retries == SLEEP_EXIT_CL0_MAX_RETRIES)
++				dev_warn(dev, "Device hasn't re-entered CL0 after 5 seconds\n");
++		}
++	}
++
++	qcusb4->link_fw_gone = wakeup_reason == WAKEUP_REASON_CBL_DIS;
++	qcusb4->current_state = QCUSB4_LINK;
++
++	return 0;
++}
++
++static void qcusb4_link_to_idle(struct qcom_usb4 *qcusb4)
++{
++	struct device *dev = qcusb4->nhi.dev;
++	struct tb *tb = dev_get_drvdata(dev);
++	int ret;
++
++	lockdep_assert_held(&qcusb4->state_lock);
++
++	/* The tunnelled root complex uses router registers until it is gone. */
++	qcusb4_pcie_stop(qcusb4);
++
++	/* A sleep exit that found the cable gone has already sent WAKEUP(CBL_DIS) */
++	if (!qcusb4->link_fw_gone) {
++		ret = qcusb4_fw_cmd_wait(qcusb4, FW_CMD_PHYS_DISCONNECT, 0,
++					 &qcusb4->disconnect_acked, 500);
++		/* Carry on regardless, the PHY is about to be repurposed anyway */
++		if (ret)
++			dev_warn(dev, "Router firmware didn't ack cable disconnect: %d\n", ret);
++	}
++
++	/*
++	 * The FW keeps going for a while after acking the disconnect, and the PHY can only be
++	 * taken away from it through a full sleep handshake. COMPLETE_SLEEP in turn requires the
++	 * TBT layer to have put the host router to sleep (_SLP) first, so cycle the domain through
++	 * runtime sleep around handing the PHY back.
++	 */
++	ret = tb_domain_runtime_suspend(tb);
++	if (ret) {
++		dev_err(dev, "Couldn't suspend the domain after cable removal: %d\n", ret);
++		goto out_fw_gone;
++	}
++
++	ret = qcusb4_enter_sleep(qcusb4);
++	if (ret) {
++		/*
++		 * Having been asked to wake back up mid-sleep, the FW won't go through another
++		 * sleep handshake, so retrying from here only ever times out again. With the cable
++		 * gone there's nothing to preserve, so power the router off and start over.
++		 */
++		dev_err(dev, "Couldn't put the router to sleep after cable removal: %d, forcing a restart\n",
++			ret);
++		qcusb4_power_off(qcusb4);
++	} else {
++		phy_exit(qcusb4->phy);
++	}
++
++	qcusb4->link_fw_gone = false;
++
++	/* The PHY is in USB3 mode now, it mustn't be woken up into */
++	ret = qcusb4_restart_cold(qcusb4);
++	if (ret) {
++		dev_err(dev, "Couldn't restart the router after cable removal: %d\n", ret);
++		return;
++	}
++
++	/* The router has been reset, the TBT core finds the topology gone */
++	tb_domain_runtime_resume(tb);
++	return;
++
++out_fw_gone:
++	/*
++	 * Still in LINK, but the FW has already been told the cable is gone. The next reconcile
++	 * retries from the domain suspend, without another PHYS_DISCONNECT.
++	 */
++	qcusb4->link_fw_gone = true;
++}
++
++static int qcusb4_router_runtime_suspend(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++
++	guard(mutex)(&qcusb4->state_lock);
++
++	return qcusb4_enter_sleep(qcusb4);
++}
++
++static int qcusb4_router_suspend_noirq(struct tb_nhi *nhi, bool wakeup)
++{
++	return qcusb4_router_runtime_suspend(nhi);
++}
++
++static int qcusb4_router_resume(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++
++	guard(mutex)(&qcusb4->state_lock);
++
++	return qcusb4_exit_sleep(qcusb4);
++}
++
++/* Brings the hardware in line with what the Type-C side asked for */
++static void qcusb4_reconcile_work(struct work_struct *work)
++{
++	struct qcom_usb4 *qcusb4 = container_of(work, struct qcom_usb4, reconcile_work);
++	struct device *dev = qcusb4->nhi.dev;
++	struct qcusb4_link_req req;
++	int ret;
++
++	req = qcusb4_get_desired_state(qcusb4);
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret) {
++		dev_err(dev, "Couldn't resume the host router: %d\n", ret);
++		return;
++	}
++
++	scoped_guard(mutex, &qcusb4->state_lock) {
++		if (qcusb4->current_state == QCUSB4_IDLE && req.usb4) {
++			ret = qcusb4_idle_to_link(qcusb4, &req);
++			if (ret)
++				dev_err(dev, "Couldn't bring up the USB4 link: %d\n", ret);
++		} else if (qcusb4->current_state == QCUSB4_LINK && !req.usb4) {
++			qcusb4_link_to_idle(qcusb4);
++		}
++	}
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++}
++
++static int qcom_usb4_sw_set(struct typec_switch_dev *sw,
++			    enum typec_orientation orientation)
++{
++	struct qcom_usb4 *qcusb4 = typec_switch_get_drvdata(sw);
++
++	guard(mutex)(&qcusb4->typec_lock);
++
++	qcusb4->desired_state.orientation = orientation;
++
++	return 0;
++}
++
++static int qcom_usb4_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
++{
++	struct qcom_usb4 *qcusb4 = typec_mux_get_drvdata(mux);
++	struct qcusb4_link_req req = { .usb4 = true };
++	struct typec_thunderbolt_data *tbt_data;
++	struct enter_usb_data *usb4_data;
++
++	guard(mutex)(&qcusb4->typec_lock);
++
++	if (state->alt && state->alt->svid == USB_TYPEC_TBT_SID) {
++		req.phy_submode = PHY_SUBMODE_TBT3;
++
++		tbt_data = state->data;
++
++		req.cable_max_gen = TBT_CABLE_SPEED(tbt_data->cable_mode);
++
++		if (FIELD_GET(TBT_CABLE_ACTIVE_PASSIVE, tbt_data->cable_mode)) {
++			req.active_cable = true;
++			req.cable_legacy_tbt3 = true;
++		}
++	} else if (!state->alt && state->mode == TYPEC_MODE_USB4) {
++		req.phy_submode = PHY_SUBMODE_USB4;
++
++		usb4_data = state->data;
++
++		req.cable_max_gen = FIELD_GET(EUDO_CABLE_SPEED_MASK, usb4_data->eudo);
++
++		/* Routers that aren't USB4 v2 can't go beyond Gen 3 regardless of the cable */
++		if (!is_usb4v2(qcusb4))
++			req.cable_max_gen = min(req.cable_max_gen, EUDO_CABLE_SPEED_USB4_GEN3);
++
++		if (FIELD_GET(EUDO_CABLE_TYPE_MASK, usb4_data->eudo) == EUDO_CABLE_TYPE_RE_TIMER)
++			req.active_cable = true;
++	} else if (state->mode == TYPEC_STATE_SAFE) {
++		/* SAFE may be transient, e.g. during DP altmode entry */
++		if (qcusb4->desired_state.orientation != TYPEC_ORIENTATION_NONE)
++			return 0;
++
++		/* The USB4 router still receives Type-C events even after it's disengaged */
++		if (!qcusb4->desired_state.usb4)
++			return 0;
++
++		req.usb4 = false;
++	} else {
++		/* Do nothing for e.g. DP altmode */
++		return 0;
++	}
++
++	req.orientation = qcusb4->desired_state.orientation;
++	if (qcusb4->nhi.nm14.enabled && req.usb4 != qcusb4->desired_state.usb4)
++		dev_info_ratelimited(qcusb4->nhi.dev,
++				     "NM14 tunnel request=%u PHY=%u cable_gen=%u active=%u\n",
++				     req.usb4, req.phy_submode, req.cable_max_gen, req.active_cable);
++	qcusb4->desired_state = req;
++
++	/*
++	 * Only record the request here. Acting on it talks to the FW and reconfigures the PHY,
++	 * which must not interleave with a system suspend/resume, so it runs from a freezable
++	 * workqueue. That also keeps the long chain of typec_mux() calls short, as otherwise
++	 * the PAN_ACK will arrive too late and the FW will get confused (with the visible result
++	 * of that being repeated UCSI messages).
++	 */
++	if (qcusb4->reconcile_enabled)
++		queue_work(qcusb4->wq, &qcusb4->reconcile_work);
++
++	return 0;
++}
++
++static int qcusb4_ring_request_irq(struct tb_ring *ring, bool no_suspend)
++{
++	struct tb_nhi *nhi = ring->nhi;
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++
++	ring->irq = qcusb4->ring_irq;
++	ring->vector = 0;
++
++	return 0;
++}
++
++static void qcusb4_ring_release_irq(struct tb_ring *ring)
++{
++	ring->irq = 0;
++}
++
++static int qcusb4_init_interrupts(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++	struct device *dev = qcusb4->nhi.dev;
++	int ret;
++
++	ret = devm_request_threaded_irq(dev, qcusb4->ring_irq, nhi_msi, nhi_msi_thread,
++					IRQF_ONESHOT | IRQF_NO_SUSPEND, "thunderbolt",
++					&qcusb4->nhi);
++	if (ret)
++		dev_err(dev, "failed to request IRQ: %d\n", ret);
++
++	return ret;
++}
++
++static void qcusb4_pre_switch_suspend(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++
++	reinit_completion(&qcusb4->sleep_ready);
++}
++
++static void qcom_usb4_del_device_link(void *data)
++{
++	device_link_del(data);
++}
++
++static bool qcom_usb4_link_node(struct tb_nhi *nhi, struct device_node *np)
++{
++	struct platform_device *pdev;
++	struct device_link *link;
++
++	if (!np || !of_device_is_available(np))
++		return false;
++
++	pdev = of_find_device_by_node(np);
++	if (!pdev)
++		return false;
++
++	/*
++	 * Enforce system-sleep suspend/resume ordering (router resumes before
++	 * tunneled native controllers and suspends after them) without forcing
++	 * the USB4 GDSC awake during non-USB4 runtime activity or unbinding
++	 * DRM/USB consumers if qcom_usb4 unbinds.
++	 */
++	link = device_link_add(&pdev->dev, nhi->dev, DL_FLAG_STATELESS);
++	put_device(&pdev->dev);
++	if (!link)
++		return false;
++
++	if (devm_add_action_or_reset(nhi->dev, qcom_usb4_del_device_link, link))
++		return false;
++
++	dev_dbg(nhi->dev, "created OF sleep link from %s\n", dev_name(&pdev->dev));
++	return true;
++}
++
++static bool qcom_usb4_add_links(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++	struct device_node *nhi_np = dev_of_node(nhi->dev);
++	struct device_node *np;
++	bool linked = false;
++
++	if (!nhi_np)
++		return false;
++
++	for_each_node_with_property(np, "usb4-host-interface") {
++		struct device_node *target = of_parse_phandle(np, "usb4-host-interface", 0);
++		bool match = (target == nhi_np);
++
++		of_node_put(target);
++		if (match && qcom_usb4_link_node(nhi, np))
++			linked = true;
++	}
++
++	if (!qcusb4->instance_idx) {
++		np = of_find_node_by_path("/soc@0/display-subsystem@ae00000/displayport-controller@ae90000");
++		if (qcom_usb4_link_node(nhi, np))
++			linked = true;
++		of_node_put(np);
++	}
++
++	return linked;
++}
++
++const struct tb_nhi_ops qcom_nhi_ops = {
++	.suspend_noirq = qcusb4_router_suspend_noirq,
++	.resume_noirq = qcusb4_router_resume,
++	.runtime_suspend = qcusb4_router_runtime_suspend,
++	.runtime_resume = qcusb4_router_resume,
++	.request_ring_irq = qcusb4_ring_request_irq,
++	.release_ring_irq = qcusb4_ring_release_irq,
++	.init_interrupts = qcusb4_init_interrupts,
++	.pre_switch_suspend = qcusb4_pre_switch_suspend,
++	.add_links = qcom_usb4_add_links,
++};
++
++static void qcom_usb4_clear_wake(void *data)
++{
++	struct device *dev = data;
++
++	dev_pm_clear_wake_irq(dev);
++}
++
++static void qcom_usb4_unregister_typec_mux(void *data)
++{
++	typec_mux_unregister(data);
++}
++
++static void qcom_usb4_unregister_typec_switch(void *data)
++{
++	typec_switch_unregister(data);
++}
++
++static int qcom_usb4_attach_power_domains(struct qcom_usb4 *qcusb4)
++{
++	static const char * const usb4_pd_name[] = { "usb4" };
++	static const char * const pcie_pd_name[] = { "pcie" };
++	struct device *dev = qcusb4->nhi.dev;
++	const struct dev_pm_domain_attach_data usb4_pd_data = {
++		.pd_names = usb4_pd_name,
++		.num_pd_names = ARRAY_SIZE(usb4_pd_name),
++		.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
++	};
++	const struct dev_pm_domain_attach_data pcie_pd_data = {
++		.pd_names = pcie_pd_name,
++		.num_pd_names = ARRAY_SIZE(pcie_pd_name),
++		.pd_flags = PD_FLAG_NO_DEV_LINK,
++	};
++	int ret;
++
++	if (dev->pm_domain)
++		return 0;
++
++	ret = devm_pm_domain_attach_list(dev, &usb4_pd_data,
++					 &qcusb4->usb4_pd);
++	if (ret < 0)
++		return dev_err_probe(dev, ret,
++				     "Couldn't attach USB4 power domain\n");
++	if (!ret)
++		return 0;
++
++	ret = devm_pm_domain_attach_list(dev, &pcie_pd_data,
++					 &qcusb4->pcie_pd);
++	if (ret < 0)
++		return dev_err_probe(dev, ret,
++				     "Couldn't attach PCIe power domain\n");
++	if (!ret)
++		return dev_err_probe(dev, -ENODEV,
++				     "PCIe power domain is missing\n");
++
++	qcusb4->pcie_pd_link = device_link_add(dev,
++					       qcusb4->pcie_pd->pd_devs[0],
++					       DL_FLAG_STATELESS);
++	if (!qcusb4->pcie_pd_link)
++		return dev_err_probe(dev, -EINVAL,
++				     "Couldn't link PCIe power domain\n");
++
++	return devm_add_action_or_reset(dev, qcom_usb4_del_device_link,
++					qcusb4->pcie_pd_link);
++}
++
++static int qcom_usb4_probe(struct platform_device *pdev)
++{
++	const struct qcom_usb4_match_data *match_data;
++	struct typec_switch_desc sw_desc = { };
++	struct typec_mux_desc mux_desc = { };
++	struct device *dev = &pdev->dev;
++	struct qcom_usb4 *qcusb4;
++	struct resource *res;
++	int wakeirq;
++	int ret;
++	int i;
++
++	/* SMEM is required to fetch the SoC serial number.. this shouldn't really ever fail */
++	if (!qcom_smem_is_available())
++		return -EPROBE_DEFER;
++
++	qcusb4 = devm_kzalloc(dev, sizeof(*qcusb4), GFP_KERNEL);
++	if (!qcusb4)
++		return -ENOMEM;
++
++	qcusb4->fw_events_buf = devm_kzalloc(dev, FW_EV_BUF_SIZE, GFP_KERNEL);
++	if (!qcusb4->fw_events_buf)
++		return -ENOMEM;
++
++	mutex_init(&qcusb4->rst_lock);
++	mutex_init(&qcusb4->state_lock);
++	mutex_init(&qcusb4->typec_lock);
++	mutex_init(&qcusb4->uc_cmd_lock);
++
++	qcusb4->current_state = QCUSB4_OFF;
++	qcusb4->desired_state.orientation = TYPEC_ORIENTATION_NONE;
++
++	init_completion(&qcusb4->disconnect_acked);
++	init_completion(&qcusb4->sleep_acked);
++	init_completion(&qcusb4->sleep_ready);
++
++	qcusb4->wq = devm_alloc_ordered_workqueue(dev, "qcusb4", WQ_FREEZABLE);
++	if (!qcusb4->wq)
++		return -ENOMEM;
++
++	ret = devm_work_autocancel(dev, &qcusb4->reconcile_work, qcusb4_reconcile_work);
++	if (ret)
++		return ret;
++
++	/* DMA isolation of the NHI does not cover tunnelled PCI requesters. */
++	qcusb4->nhi.iommu_dma_protection =
++		!of_machine_is_compatible("medion,sprchrgd14s1");
++	qcusb4->nhi.dev = dev;
++
++	ret = qcom_usb4_attach_power_domains(qcusb4);
++	if (ret)
++		return ret;
++
++	qcusb4->nhi.iobase = devm_platform_ioremap_resource_byname(pdev, "nhi");
++	ret = PTR_ERR_OR_ZERO(qcusb4->nhi.iobase);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't get NHI region\n");
++
++	ret = qcom_usb4_get_mmio_regions(qcusb4);
++	if (ret)
++		return ret;
++
++	ret = qcusb4_pcie_init(qcusb4);
++	if (ret)
++		return dev_err_probe(dev, ret, "tunnelled PCIe root complex\n");
++
++	qcusb4->pinctrl = devm_pinctrl_get(dev);
++	if (IS_ERR(qcusb4->pinctrl))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->pinctrl),
++				     "Couldn't get pinctrl entries\n");
++
++	qcusb4->pinctrl_active = pinctrl_lookup_state(qcusb4->pinctrl, "default");
++	if (IS_ERR(qcusb4->pinctrl_active))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->pinctrl_active),
++				     "Couldn't get default pin state\n");
++
++	qcusb4->pinctrl_inactive = pinctrl_lookup_state(qcusb4->pinctrl, "reset");
++	if (IS_ERR(qcusb4->pinctrl_inactive))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->pinctrl_inactive),
++				     "Couldn't get reset pin state\n");
++
++	ret = pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_inactive);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't set pinctrl reset state\n");
++
++	qcusb4->phy = devm_phy_get(dev, "usb4");
++	if (IS_ERR(qcusb4->phy))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->phy), "Couldn't get the USB4 phy\n");
++
++	/* NoC clocks ought to be enabled first */
++	qcusb4->clks[0].id = "noc_aggr_south";
++	qcusb4->clks[1].id = "noc_sys";
++	qcusb4->clks[2].id = "master";
++	qcusb4->clks[3].id = "tmu";
++	qcusb4->clks[4].id = "ahb";
++	qcusb4->clks[5].id = "axi";
++	qcusb4->clks[6].id = "sb";
++	qcusb4->clks[7].id = "pcie_pipe";
++	qcusb4->clks[8].id = "usb_pipe";
++	ret = devm_clk_bulk_get(dev, NUM_CLKS, qcusb4->clks);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Couldn't get clocks\n");
++
++	qcusb4->hrr_clk = devm_clk_get_optional(dev, "hrr");
++	if (IS_ERR(qcusb4->hrr_clk))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->hrr_clk),
++				     "Couldn't get the HRR clock\n");
++
++	qcusb4->mux_clks[0].id = "sys";
++	qcusb4->mux_clks[MUX_CLK_PHY_RX0].id = "phy_rx0";
++	qcusb4->mux_clks[MUX_CLK_PHY_RX1].id = "phy_rx1";
++	qcusb4->mux_clks[MUX_CLK_DP0].id = "dp0";
++	qcusb4->mux_clks[MUX_CLK_DP1].id = "dp1";
++	ret = devm_clk_bulk_get(dev, NUM_MUX_CLKS, qcusb4->mux_clks);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Couldn't get clocks\n");
++
++	qcusb4->core_reset = devm_reset_control_get_optional_exclusive(dev, "core");
++	if (IS_ERR(qcusb4->core_reset))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->core_reset),
++				     "Couldn't get core reset\n");
++
++	qcusb4->usb_pipe_reset = devm_reset_control_get_optional_exclusive(dev, "usb_pipe");
++	if (IS_ERR(qcusb4->usb_pipe_reset))
++		return dev_err_probe(dev, PTR_ERR(qcusb4->usb_pipe_reset),
++				     "Couldn't get usb_pipe reset\n");
++
++	qcusb4->misc_resets[0].id = "sys";
++	qcusb4->misc_resets[1].id = "rx0";
++	qcusb4->misc_resets[2].id = "rx1";
++	qcusb4->misc_resets[3].id = "pcie_pipe";
++	qcusb4->misc_resets[4].id = "tmu";
++	qcusb4->misc_resets[5].id = "hia_master";
++	qcusb4->misc_resets[6].id = "dp0";
++	qcusb4->misc_resets[7].id = "dp1";
++	ret = devm_reset_control_bulk_get_exclusive(dev, NUM_MISC_RESETS, qcusb4->misc_resets);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't get misc resets\n");
++
++	ret = dev_pm_opp_of_find_icc_paths(dev, NULL);
++	if (ret)
++		return ret;
++
++	ret = devm_pm_opp_set_clkname(dev, "master");
++	if (ret)
++		return ret;
++
++	ret = devm_pm_opp_of_add_table(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "Invalid OPP table\n");
++
++	qcusb4->nhi.ops = &qcom_nhi_ops;
++
++	/* All three rings share a single interrupt */
++	qcusb4->ring_irq = platform_get_irq_byname(pdev, "ring_data");
++	if (qcusb4->ring_irq < 0)
++		return qcusb4->ring_irq;
++
++	wakeirq = platform_get_irq_byname(pdev, "wake");
++	if (wakeirq < 0)
++		return wakeirq;
++
++	ret = dev_pm_set_dedicated_wake_irq(dev, wakeirq);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't set the wake interrupt\n");
++
++	ret = devm_add_action_or_reset(dev, qcom_usb4_clear_wake, dev);
++	if (ret)
++		return ret;
++
++	qcusb4->fw_ev_irq = platform_get_irq_byname(pdev, "fw");
++	if (qcusb4->fw_ev_irq < 0)
++		return dev_err_probe(dev, qcusb4->fw_ev_irq, "Couldn't get firmware interrupt");
++
++	ret = devm_request_threaded_irq(dev, qcusb4->fw_ev_irq, qcom_usb4_fw_irq_handler,
++					qcom_usb4_fw_irq_thread,
++					IRQF_NO_AUTOEN | IRQF_ONESHOT | IRQF_NO_SUSPEND,
++					"qcom_usb4_fw", qcusb4);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't request the firmware interrupt\n");
++
++	qcusb4->pcieap_irq = platform_get_irq_byname(pdev, "pcieap");
++	if (qcusb4->pcieap_irq < 0)
++		return qcusb4->pcieap_irq;
++
++	ret = devm_request_irq(dev, qcusb4->pcieap_irq, qcom_usb4_pcie_ap_irq_handler,
++			       IRQF_NO_AUTOEN | IRQF_NO_SUSPEND, "pcie_ap", qcusb4);
++	if (ret)
++		return ret;
++
++	/* For UUID setup */
++	ret = qcom_smem_get_serial_no(&qcusb4->chip_serial_no);
++	if (ret)
++		return dev_err_probe(dev, ret, "Couldn't get SoC serial number\n");
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	match_data = device_get_match_data(dev);
++	if (!match_data)
++		return dev_err_probe(dev, -EINVAL, "Missing match data for this compatible\n");
++
++	for (i = 0; i < match_data->num_entries; i++) {
++		if (match_data->entries[i].mmio_base == res->start) {
++			qcusb4->instance_idx = i;
++			qcusb4->match_data = match_data;
++			break;
++		}
++	}
++
++	if (i == match_data->num_entries)
++		return dev_err_probe(dev, -EINVAL, "Router not described in match data\n");
++
++	sw_desc.drvdata = qcusb4;
++	sw_desc.fwnode = dev_fwnode(dev);
++	sw_desc.set = qcom_usb4_sw_set;
++
++	qcusb4->typec_sw = typec_switch_register(dev, &sw_desc);
++	if (IS_ERR(qcusb4->typec_sw)) {
++		return dev_err_probe(dev, PTR_ERR(qcusb4->typec_sw),
++				     "Failed to register Type-C switch\n");
++	}
++
++	ret = devm_add_action_or_reset(dev, qcom_usb4_unregister_typec_switch,
++				       qcusb4->typec_sw);
++	if (ret)
++		return ret;
++
++	mux_desc.drvdata = qcusb4;
++	mux_desc.fwnode = dev_fwnode(dev);
++	mux_desc.set = qcom_usb4_mux_set;
++
++	qcusb4->typec_mux = typec_mux_register(dev, &mux_desc);
++	if (IS_ERR(qcusb4->typec_mux)) {
++		return dev_err_probe(dev, PTR_ERR(qcusb4->typec_mux),
++				     "Failed to register Type-C mux\n");
++	}
++
++	ret = devm_add_action_or_reset(dev, qcom_usb4_unregister_typec_mux,
++				       qcusb4->typec_mux);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &qcusb4->state_lock) {
++		ret = qcusb4_power_up(qcusb4, true, false);
++		if (!ret)
++			qcusb4->current_state = QCUSB4_IDLE;
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to initialize the USB4 host router\n");
++
++	/* pci.c copypasta */
++	pm_runtime_forbid(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	pm_runtime_get_noresume(dev);
++
++	ret = nhi_probe(&qcusb4->nhi);
++	if (ret) {
++		pm_runtime_put_noidle(dev);
++		pm_runtime_disable(dev);
++		pm_runtime_set_suspended(dev);
++
++		scoped_guard(mutex, &qcusb4->state_lock)
++			qcusb4_power_off(qcusb4);
++
++		return dev_err_probe(dev, ret, "NHI common probe failed\n");
++	}
++
++	qcusb4->rcdev.owner = THIS_MODULE;
++	qcusb4->rcdev.ops = &qcusb4_pcie_sync_rst_ops;
++	qcusb4->rcdev.of_node = dev->of_node;
++	qcusb4->rcdev.nr_resets = QCOM_GLYMUR_USB4_PCIE_PERST + 1;
++	ret = devm_reset_controller_register(dev, &qcusb4->rcdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to register reset controller\n");
++
++	/* Act on whatever Type-C reported so far */
++	scoped_guard(mutex, &qcusb4->typec_lock) {
++		qcusb4->reconcile_enabled = true;
++		queue_work(qcusb4->wq, &qcusb4->reconcile_work);
++	}
++
++	return 0;
++}
++
++static void qcom_usb4_remove(struct platform_device *pdev)
++{
++	struct tb *tb = platform_get_drvdata(pdev);
++	struct device *dev = &pdev->dev;
++	struct qcom_usb4 *qcusb4;
++	struct tb_nhi *nhi;
++
++	if (!tb)
++		return;
++
++	nhi = tb->nhi;
++	qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++
++	devm_release_action(dev, qcom_usb4_unregister_typec_mux, qcusb4->typec_mux);
++	devm_release_action(dev, qcom_usb4_unregister_typec_switch, qcusb4->typec_sw);
++	devm_release_action(dev, devm_work_drop, &qcusb4->reconcile_work);
++
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++	pm_runtime_forbid(&pdev->dev);
++
++	tb_domain_remove(tb);
++	nhi_shutdown(nhi);
++
++	guard(mutex)(&qcusb4->state_lock);
++
++	qcusb4_pcie_stop(qcusb4);
++
++	/* Only stays ASLEEP if the runtime resume above failed, nothing to do then */
++	if (qcusb4->current_state == QCUSB4_IDLE || qcusb4->current_state == QCUSB4_LINK)
++		qcusb4_power_off(qcusb4);
++}
++
++/*
++ * On NM14, an idle router that completed runtime suspend has already
++ * halted its uC and gated its clocks. Removal would cold-load firmware
++ * just to tear it down. For final shutdown only, keep that router asleep.
++ * Never skip cleanup of a live link or a PCIe host.
++ */
++static void qcom_usb4_shutdown(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct tb *tb = platform_get_drvdata(pdev);
++	struct qcom_usb4 *qcusb4;
++	bool idle;
++
++	if (!tb)
++		return;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (!of_machine_is_compatible("medion,sprchrgd14s1") ||
++	    qcusb4->instance_idx || qcusb4->pcie_np)
++		goto remove;
++
++	scoped_guard(mutex, &qcusb4->typec_lock)
++		qcusb4->reconcile_enabled = false;
++	cancel_work_sync(&qcusb4->reconcile_work);
++
++	/* Drain PM transitions without servicing a queued wake request. */
++	__pm_runtime_disable(dev, false);
++	scoped_guard(mutex, &qcusb4->state_lock) {
++		idle = pm_runtime_status_suspended(dev) &&
++		       qcusb4->current_state == QCUSB4_ASLEEP &&
++		       qcusb4->sleep_from == QCUSB4_IDLE &&
++		       !qcusb4_get_desired_state(qcusb4).usb4;
++	}
++	if (idle) {
++		dev_pm_clear_wake_irq(dev);
++		dev_info(dev, "NM14 shutdown: leaving idle router asleep\n");
++		return;
++	}
++	pm_runtime_enable(dev);
++remove:
++	qcom_usb4_remove(pdev);
++}
++
++static const struct qcom_usb4_router_instance_data x1e80100_instances[] = {
++	[0] = { .mmio_base = 0x15600000, .usb4v2_capable = false },
++	[1] = { .mmio_base = 0x15700000, .usb4v2_capable = false },
++	[2] = { .mmio_base = 0x15500000, .usb4v2_capable = false },
++};
++
++static const struct qcom_usb4_router_instance_data glymur_instances[] = {
++	[0] = { .mmio_base = 0x15600000, .usb4v2_capable = false },
++	[1] = { .mmio_base = 0x15800000, .usb4v2_capable = true },
++	[2] = { .mmio_base = 0x15700000, .usb4v2_capable = false },
++};
++
++static const struct qcom_usb4_match_data x1e80100_data = {
++	.entries = x1e80100_instances,
++	.num_entries = ARRAY_SIZE(x1e80100_instances),
++	.drom_tid = 0x2833,
++};
++
++static const struct qcom_usb4_match_data glymur_data = {
++	.entries = glymur_instances,
++	.num_entries = ARRAY_SIZE(glymur_instances),
++	.drom_tid = 0x34eb,
++};
++
++static const struct of_device_id qcom_usb4_of_match_table[] = {
++	{ .compatible = "qcom,x1e80100-usb4-hr", .data = &x1e80100_data },
++	{ .compatible = "qcom,glymur-usb4-hr", .data = &glymur_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_usb4_of_match_table);
++
++/*
++ * Platform NHI system-sleep wrapper for Qualcomm USB4:
++ * 1. If the router is already runtime-suspended (QCUSB4_ASLEEP), leave it
++ *    asleep across s2idle instead of cold-booting firmware inside suspend.
++ * 2. If the router is active, suspend the domain and router during normal
++ *    .suspend while threaded IRQs and control-channel workqueues are still
++ *    alive, avoiding config-space timeouts inside noirq.
++ */
++static int qcom_usb4_pm_suspend(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++	int ret;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	qcusb4->pm_kept_asleep = false;
++	qcusb4->pm_suspended_early = false;
++
++	scoped_guard(mutex, &qcusb4->typec_lock)
++		qcusb4->reconcile_enabled = false;
++	cancel_work_sync(&qcusb4->reconcile_work);
++
++	if (pm_runtime_status_suspended(dev)) {
++		qcusb4->pm_kept_asleep = true;
++		return 0;
++	}
++
++	if (nhi_pm_ops.runtime_suspend) {
++		ret = nhi_pm_ops.runtime_suspend(dev);
++		if (ret) {
++			scoped_guard(mutex, &qcusb4->typec_lock)
++				qcusb4->reconcile_enabled = true;
++			return ret;
++		}
++		qcusb4->pm_suspended_early = true;
++		return 0;
++	}
++
++	return nhi_pm_ops.suspend ? nhi_pm_ops.suspend(dev) : 0;
++}
++
++static int qcom_usb4_pm_suspend_noirq(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (qcusb4->pm_kept_asleep || qcusb4->pm_suspended_early)
++		return 0;
++
++	return nhi_pm_ops.suspend_noirq ? nhi_pm_ops.suspend_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_resume_noirq(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (qcusb4->pm_kept_asleep || qcusb4->pm_suspended_early)
++		return 0;
++
++	return nhi_pm_ops.resume_noirq ? nhi_pm_ops.resume_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_resume(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++	int ret = 0;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++
++	if (qcusb4->pm_suspended_early) {
++		qcusb4->pm_suspended_early = false;
++		if (nhi_pm_ops.runtime_resume)
++			ret = nhi_pm_ops.runtime_resume(dev);
++	} else if (qcusb4->pm_kept_asleep) {
++		qcusb4->pm_kept_asleep = false;
++	}
++
++	scoped_guard(mutex, &qcusb4->typec_lock) {
++		qcusb4->reconcile_enabled = true;
++		if (qcusb4->desired_state.usb4 ||
++		    qcusb4->current_state == QCUSB4_LINK)
++			queue_work(qcusb4->wq, &qcusb4->reconcile_work);
++	}
++
++	return ret;
++}
++
++static void qcom_usb4_pm_complete(struct device *dev)
++{
++	if (!pm_runtime_status_suspended(dev) && nhi_pm_ops.complete)
++		nhi_pm_ops.complete(dev);
++}
++
++static int qcom_usb4_pm_freeze_noirq(struct device *dev)
++{
++	return nhi_pm_ops.freeze_noirq ? nhi_pm_ops.freeze_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_thaw_noirq(struct device *dev)
++{
++	return nhi_pm_ops.thaw_noirq ? nhi_pm_ops.thaw_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_runtime_suspend(struct device *dev)
++{
++	return nhi_pm_ops.runtime_suspend ? nhi_pm_ops.runtime_suspend(dev) : 0;
++}
++
++static int qcom_usb4_pm_runtime_resume(struct device *dev)
++{
++	return nhi_pm_ops.runtime_resume ? nhi_pm_ops.runtime_resume(dev) : 0;
++}
++
++static const struct dev_pm_ops qcom_usb4_pm_ops = {
++	.suspend = qcom_usb4_pm_suspend,
++	.resume = qcom_usb4_pm_resume,
++	.suspend_noirq = qcom_usb4_pm_suspend_noirq,
++	.resume_noirq = qcom_usb4_pm_resume_noirq,
++	.freeze_noirq = qcom_usb4_pm_freeze_noirq,
++	.thaw_noirq = qcom_usb4_pm_thaw_noirq,
++	.restore_noirq = qcom_usb4_pm_resume_noirq,
++	.poweroff = qcom_usb4_pm_suspend,
++	.poweroff_noirq = qcom_usb4_pm_suspend_noirq,
++	.complete = qcom_usb4_pm_complete,
++	.runtime_suspend = qcom_usb4_pm_runtime_suspend,
++	.runtime_resume = qcom_usb4_pm_runtime_resume,
++};
++
++static struct platform_driver qcom_usb4_driver = {
++	.probe = qcom_usb4_probe,
++	.remove = qcom_usb4_remove,
++	.shutdown = qcom_usb4_shutdown,
++	.driver = {
++		.name = "qcom_usb4",
++		.of_match_table = qcom_usb4_of_match_table,
++		.pm = &qcom_usb4_pm_ops,
++	},
++};
++MODULE_DESCRIPTION("Qualcomm USB4 driver");
++MODULE_LICENSE("GPL");
++
++module_platform_driver(qcom_usb4_driver);
+diff --git a/drivers/thunderbolt/qcom.h b/drivers/thunderbolt/qcom.h
+--- a/drivers/thunderbolt/qcom.h
++++ b/drivers/thunderbolt/qcom.h
+@@ -0,0 +1,269 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef __USB4_QCOM_H__
++#define __USB4_QCOM_H__
++
++#include <linux/reset-controller.h>
++
++#define NUM_CLKS			9
++#define NUM_MUX_CLKS			5
++#define MUX_CLK_PHY_RX0			1
++#define MUX_CLK_PHY_RX1			2
++#define MUX_CLK_DP0			3
++#define MUX_CLK_DP1			4
++
++#define NUM_MISC_RESETS			8
++
++/*
++ * Each state implies what may be touched:
++ * OFF:    nothing is clocked
++ * IDLE:   router clocked off XO, uC running
++ * LINK:   PHY in USB4/TBT mode and owned by us, RX clocks sourced from it
++ * ASLEEP: COMPLETE_SLEEP acked, uC and clocks off
++ */
++enum qcusb4_hw_state {
++	QCUSB4_OFF,
++	QCUSB4_IDLE,
++	QCUSB4_LINK,
++	QCUSB4_ASLEEP,
++};
++
++/* What the Type-C side last asked for, consumed by the reconcile work */
++struct qcusb4_link_req {
++	bool usb4;
++	enum typec_orientation orientation;
++	enum tbt_phy_submode phy_submode;
++	bool active_cable;
++	bool cable_legacy_tbt3;
++	unsigned int cable_max_gen;
++};
++
++struct qcom_usb4 {
++	struct tb_nhi nhi;
++
++	/*
++	 * The USB4 PHY acts as a clocksource to parts of the router - it may only be disabled
++	 * after we receive FW_MSG_DISCONNECT or FW_MSG_SLEEP_DONE and must be re-enabled prior
++	 * to attempting any link establishment or maintenance operations.
++	 */
++	struct phy *phy;
++	struct typec_mux_dev *typec_mux;
++	struct typec_switch_dev *typec_sw;
++	u32 chip_serial_no;
++	u8 instance_idx;
++	const struct qcom_usb4_match_data *match_data;
++
++	int fw_ev_irq;
++	int ring_irq;
++	int pcieap_irq;
++
++	/* Shadowed standard registers */
++	void __iomem *router_cs;
++
++	/* Implementation-specific registers */
++	void __iomem *lane0_cs;
++	void __iomem *pcie_cfg;
++	void __iomem *port_group;
++	void __iomem *router_cfg;
++	void __iomem *sideband;
++	void __iomem *uc_per;
++	void __iomem *uc_ram;
++	size_t uc_ram_size;
++	void __iomem *usb_cfg;
++	void __iomem *cfg;
++	void __iomem *pcie_ap;
++	struct dev_pm_domain_list *usb4_pd;
++	struct dev_pm_domain_list *pcie_pd;
++	struct device_link *pcie_pd_link;
++
++	/* USB4_MODE toggle in TCSR */
++	struct regmap *tcsr_usb4_mode;
++	unsigned int tcsr_args[2];
++
++	struct clk_bulk_data clks[NUM_CLKS];
++	struct clk_bulk_data mux_clks[NUM_MUX_CLKS];
++	struct clk *hrr_clk;
++
++	struct reset_control *core_reset;
++	struct reset_control *usb_pipe_reset;
++	struct reset_control_bulk_data misc_resets[NUM_MISC_RESETS];
++	struct reset_controller_dev rcdev;
++	/* Protects mmio_ok and pcie_rst_asserted */
++	struct mutex rst_lock;
++	/* Set while the registers backing rcdev are clocked */
++	bool mmio_ok;
++	/* Last level requested through rcdev, replayed when the router comes back */
++	bool pcie_rst_asserted;
++	/* Last PERST# level requested through rcdev, replayed when the router comes back */
++	bool pcie_perst_asserted;
++
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pinctrl_active;
++	struct pinctrl_state *pinctrl_inactive;
++
++	u32 next_fw_ev_idx;
++	struct qcom_usb4_fw_events *fw_events_buf;
++	u16 fw_ev_total_entry_num;
++	u16 fw_ev_entry_size;
++	u32 fw_ev_ring_size;
++	void __iomem *fw_ev_rb_base;
++
++	/* Serializes all state transitions, protects current_state and sleep_from */
++	struct mutex state_lock;
++	enum qcusb4_hw_state current_state;
++	/* The state ASLEEP was entered from, i.e. whether the PHY is still ours */
++	enum qcusb4_hw_state sleep_from;
++
++	/* Protects desired_state and reconcile_enabled */
++	struct mutex typec_lock;
++	struct qcusb4_link_req desired_state;
++	bool reconcile_enabled;
++
++	/* Protects uc_online and serializes FW commands */
++	struct mutex uc_cmd_lock;
++	/* Set while the uC accepts commands */
++	bool uc_online;
++
++	struct completion disconnect_acked;
++	struct completion sleep_acked;
++	struct completion sleep_ready;
++
++	struct workqueue_struct *wq;
++	struct work_struct reconcile_work;
++	/* Cable properties of the current link, valid in LINK (and ASLEEP from LINK) */
++	struct qcusb4_link_req link;
++	/* In LINK: the FW was already told about the disconnect by WAKEUP(CBL_DIS) */
++	bool link_fw_gone;
++
++	/*
++	 * The tunnelled PCIe root complex, a child node that is a device only
++	 * while a USB4 link (and so a possible PCIe tunnel) exists.
++	 */
++	struct device_node *pcie_np;
++	struct platform_device *pcie_pdev;
++	struct delayed_work pcie_work;
++	struct notifier_block pcie_nb;
++	struct mutex pcie_lock;
++	bool pcie_link;
++	unsigned int pcie_attempts;
++
++	/* Registers that need manual save-restore */
++	u32 router_cs_1_val;
++	u32 router_cs_5_val;
++	u32 lane0_cs_19_val;
++	u32 last_lfps_state;
++
++	/* System sleep state tracking */
++	bool pm_kept_asleep;
++	bool pm_suspended_early;
++};
++
++struct qcom_usb4_router_instance_data {
++	u32 mmio_base;
++	bool usb4v2_capable;
++};
++
++struct qcom_usb4_match_data {
++	const struct qcom_usb4_router_instance_data * const entries;
++	const unsigned int num_entries;
++	u16 drom_tid;
++};
++
++struct drom_tbt3_hdr {
++	u32 crc32;
++	u8 ver;
++	/* Bits [15:12] are reserved */
++	u16 len;
++	u16 vendor_id;
++	u16 model_id;
++	u8 model_rev;
++	u8 nvm_rev;
++} __packed;
++
++struct drom_adp_details {
++	u8 adapter_number : 6;
++	u8 disabled : 1;
++	u8 entry : 1;
++} __packed;
++
++struct drom_entry_details {
++	u8 type : 6;
++	u8 res : 1;
++	u8 adp_entry : 1;
++} __packed;
++
++struct drom_dp_adp_hdr {
++	u8 len;
++	struct drom_adp_details details;
++	u16 res;
++	u8 lane_adapter;
++} __packed;
++
++struct drom_vendor_hdr {
++	u8 len;
++	struct drom_entry_details details;
++	char name[28];
++	// fn: 0-2
++	// 3-4 dev hi
++	// 5-7 dev_low
++} __packed;
++
++struct drom_model_hdr {
++	u8 len;
++	struct drom_entry_details details;
++	char name[15];
++	// fn: 0-2
++	// 3-4 dev hi
++	// 5-7 dev_low
++} __packed;
++
++struct drom_product_hdr {
++	u8 len;
++	struct drom_entry_details details;
++	u16 usb_spec_ver;
++	u16 vendor_id;
++	u16 product_id;
++	u16 product_fw_rev;
++	u32 tid;
++	u8 product_hw_rev;
++} __packed;
++
++struct drom_lane_adp_hdr {
++	u8 len;
++	struct drom_adp_details details;
++	u8 dual_lane;
++	u8 secondary_adapter;
++	u8 res[4];
++} __packed;
++
++struct drom_pcie_adp_hdr {
++	u8 len;
++	struct drom_adp_details details;
++	u8 bus_func;
++} __packed;
++
++struct drom_tmu_hdr {
++	u8 len;
++	struct drom_entry_details details;
++	u8 mode;
++} __packed;
++
++struct qcom_usb4_drom {
++	u8 crc8;
++	u64 uuid;
++	struct drom_tbt3_hdr tbt3;
++	struct drom_dp_adp_hdr dp0;
++	struct drom_dp_adp_hdr dp1;
++	struct drom_vendor_hdr vendor;
++	struct drom_model_hdr model;
++	struct drom_product_hdr product_descriptor;
++	struct drom_lane_adp_hdr lane0;
++	struct drom_lane_adp_hdr lane1;
++	struct drom_pcie_adp_hdr pcie;
++	struct drom_tmu_hdr tmu;
++} __packed;
++
++#endif
+diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
+--- a/drivers/thunderbolt/switch.c
++++ b/drivers/thunderbolt/switch.c
+@@ -3660,6 +3660,7 @@
+  */
+ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
+ {
++	struct tb_nhi *nhi = sw->tb->nhi;
+ 	unsigned int flags = 0;
+ 	struct tb_port *port;
+ 	int err;
+@@ -3693,6 +3694,9 @@
+ 
+ 	tb_switch_set_wake(sw, flags, runtime);
+ 
++	if (nhi->ops->pre_switch_suspend)
++		nhi->ops->pre_switch_suspend(nhi);
++
+ 	if (tb_switch_is_usb4(sw))
+ 		usb4_switch_set_sleep(sw);
+ 	else
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -9,6 +9,7 @@
+ #include <linux/slab.h>
+ #include <linux/errno.h>
+ #include <linux/delay.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/stringify.h>
+ 
+@@ -16,7 +17,7 @@
+ #include "tb_regs.h"
+ #include "tunnel.h"
+ 
+-#define TB_TIMEOUT		100	/* ms */
++#define TB_TIMEOUT		500	/* ms */
+ #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
+ 
+ /*
+@@ -2288,6 +2289,9 @@
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 	struct tb_tunnel *tunnel;
+ 
++	if (tb->security_level == TB_SECURITY_NOPCIE)
++		return -EOPNOTSUPP;
++
+ 	up = tb_switch_find_port(sw, TB_TYPE_PCIE_UP);
+ 	if (!up)
+ 		return 0;
+@@ -3343,7 +3347,11 @@
+ 	if (!tb)
+ 		return NULL;
+ 
+-	if (tb_acpi_may_tunnel_pcie())
++	/* No verified PCIe DMA isolation for this EL1 lab target. */
++	if (of_machine_is_compatible("medion,sprchrgd14s1") &&
++	    of_device_is_compatible(nhi->dev->of_node, "qcom,x1e80100-usb4-hr"))
++		tb->security_level = TB_SECURITY_NOPCIE;
++	else if (tb_acpi_may_tunnel_pcie())
+ 		tb->security_level = TB_SECURITY_USER;
+ 	else
+ 		tb->security_level = TB_SECURITY_NOPCIE;
+diff --git a/drivers/thunderbolt/tb.h b/drivers/thunderbolt/tb.h
+--- a/drivers/thunderbolt/tb.h
++++ b/drivers/thunderbolt/tb.h
+@@ -9,6 +9,7 @@
+ #ifndef TB_H_
+ #define TB_H_
+ 
++#include <linux/crc32.h>
+ #include <linux/debugfs.h>
+ #include <linux/nvmem-provider.h>
+ #include <linux/pci.h>
+@@ -1330,6 +1331,25 @@
+ 	return usb4_switch_version(sw) > 0;
+ }
+ 
++static inline u8 tb_crc8(u8 *data, int len)
++{
++	int i, j;
++	u8 val = 0xff;
++
++	for (i = 0; i < len; i++) {
++		val ^= data[i];
++		for (j = 0; j < 8; j++)
++			val = (val << 1) ^ ((val & 0x80) ? 7 : 0);
++	}
++
++	return val;
++}
++
++static inline u32 tb_crc32(void *data, size_t len)
++{
++	return ~crc32c(~0, data, len);
++}
++
+ void usb4_switch_check_wakes(struct tb_switch *sw);
+ int usb4_switch_setup(struct tb_switch *sw);
+ int usb4_switch_configuration_valid(struct tb_switch *sw);
+diff --git a/drivers/thunderbolt/tb_regs.h b/drivers/thunderbolt/tb_regs.h
+--- a/drivers/thunderbolt/tb_regs.h
++++ b/drivers/thunderbolt/tb_regs.h
+@@ -193,6 +193,7 @@
+ #define USB4_VERSION_MAJOR_MASK			GENMASK(7, 5)
+ 
+ #define ROUTER_CS_1				0x01
++#define ROUTER_CS_1_UA				GENMASK(13, 8)
+ #define ROUTER_CS_3				0x03
+ #define ROUTER_CS_3_V				BIT(31)
+ #define ROUTER_CS_4				0x04
+@@ -388,6 +389,7 @@
+ #define PORT_CS_18_WOCS				BIT(16)
+ #define PORT_CS_18_WODS				BIT(17)
+ #define PORT_CS_18_WOU4S			BIT(18)
++#define PORT_CS_18_WOIDS			BIT(19)
+ #define PORT_CS_18_CSA				BIT(22)
+ #define PORT_CS_18_TIP				BIT(24)
+ #define PORT_CS_19				0x13
+@@ -397,6 +399,7 @@
+ #define PORT_CS_19_WOC				BIT(16)
+ #define PORT_CS_19_WOD				BIT(17)
+ #define PORT_CS_19_WOU4				BIT(18)
++#define PORT_CS_19_WOID				BIT(19)
+ #define PORT_CS_19_START_ASYM			BIT(24)
+ 
+ /* Display Port adapter registers */
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -319,6 +319,9 @@
+ 	struct tb_port *up = tunnel->dst_port;
+ 	int ret;
+ 
++	if (tunnel->tb->security_level == TB_SECURITY_NOPCIE)
++		return -EOPNOTSUPP;
++
+ 	ret = tb_switch_is_usb4(down->sw) ?
+ 		tb_pci_port_ltssm_state_detect(down) : 0;
+ 	if (ret)
+diff --git a/drivers/thunderbolt/usb4.c b/drivers/thunderbolt/usb4.c
+--- a/drivers/thunderbolt/usb4.c
++++ b/drivers/thunderbolt/usb4.c
+@@ -279,8 +279,13 @@
+ 	 * Only enable PCIe tunneling if the parent router supports it
+ 	 * and it is not disabled.
+ 	 */
+-	if (tb_acpi_may_tunnel_pcie() &&
+-	    tb_switch_find_port(parent, TB_TYPE_PCIE_DOWN)) {
++	if (sw->tb->security_level == TB_SECURITY_NOPCIE) {
++		val &= ~(ROUTER_CS_5_PTO | ROUTER_CS_5_HCO);
++		if (sw->tb->nhi->nm14.enabled)
++			tb_sw_info(sw, "NM14 USB4 peer, parent PCIe adapter=%d, PCIe disabled\n",
++				   !!tb_switch_find_port(parent, TB_TYPE_PCIE_DOWN));
++	} else if (tb_acpi_may_tunnel_pcie() &&
++		   tb_switch_find_port(parent, TB_TYPE_PCIE_DOWN)) {
+ 		val |= ROUTER_CS_5_PTO;
+ 		/*
+ 		 * xHCI can be enabled if PCIe tunneling is supported
+diff --git a/include/linux/thunderbolt.h b/include/linux/thunderbolt.h
+--- a/include/linux/thunderbolt.h
++++ b/include/linux/thunderbolt.h
+@@ -501,7 +501,8 @@
+ /**
+  * struct tb_nhi - thunderbolt native host interface
+  * @lock: Must be held during ring creation/destruction. Is acquired by
+- *	  interrupt_work when dispatching interrupts to individual rings.
++ *	  the interrupt thread when dispatching interrupts to individual
++ *	  rings.
+  * @dev: Device associated with this NHI instance
+  * @ops: NHI specific optional ops
+  * @iobase: MMIO space of the NHI
+@@ -511,8 +512,6 @@
+  * @going_away: The host controller device is about to disappear so when
+  *		this flag is set, avoid touching the hardware anymore.
+  * @iommu_dma_protection: An IOMMU will isolate external-facing ports.
+- * @interrupt_work: Work scheduled to handle ring interrupt when no
+- *		    MSI-X is used.
+  * @hop_count: Number of rings (end point hops) supported by NHI.
+  * @quirks: NHI specific quirks if any
+  * @domain_released: Completed when domain has been fully released
+@@ -521,6 +520,7 @@
+  *		downstream ports to signal disconnect before tearing down the
+  *		router tree. Only Thunderbolt 3 devices are reset; USB4
+  *		routers are skipped.
++ * @nm14: One-shot control channel timestamps for the NM14 test kernel
+  */
+ struct tb_nhi {
+ 	spinlock_t lock;
+@@ -532,11 +532,16 @@
+ 	u32 *interrupt_mask;
+ 	bool going_away;
+ 	bool iommu_dma_protection;
+-	struct work_struct interrupt_work;
+ 	u32 hop_count;
+ 	unsigned long quirks;
+ 	struct completion domain_released;
+ 	bool host_reset;
++	struct {
++		bool enabled;
++		u64 tx_ns, rx_ns, post_ns, primed_ns, irq_ns, status_ns;
++		u32 first_status;
++		bool overflow_seen;
++	} nm14;
+ };
+ 
+ /**
+@@ -639,11 +644,13 @@
+  * @flags: Flags for the frame (see &enum ring_desc_flags)
+  * @eof: End of frame protocol defined field
+  * @sof: Start of frame protocol defined field
++ * @ring: Ring the frame was completed on
+  */
+ struct ring_frame {
+ 	dma_addr_t buffer_phy;
+ 	ring_cb callback;
+ 	struct list_head list;
++	struct tb_ring *ring;
+ 	u32 size:12;
+ 	u32 flags:12;
+ 	u32 eof:4;

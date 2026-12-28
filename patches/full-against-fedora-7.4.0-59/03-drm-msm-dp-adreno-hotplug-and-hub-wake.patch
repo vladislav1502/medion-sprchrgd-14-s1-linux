@@ -1,0 +1,977 @@
+From: Multiple Upstream Authors & Community Contributors <dri-devel@lists.freedesktop.org>
+Subject: [PATCH 3/9] drm/msm: Adreno GMU component / DP AUX bandwidth series + USB-C hot-unplug PHY/RPM & DPCD D0 fixes
+
+Upstream Attribution & Separation of Work:
+- Adreno GMU component / device-link adjustments (`a6xx_*`, `adreno_*`, `msm_drv.*`, `panel-edp.c`):
+  adapted from `linux-omarchy-aarch64` (`omacom/omarchy-pkgs` patches 2139, 2151, 2872, 2873, 3112).
+- DisplayPort AUX fallback & link bandwidth tracking (`dp_ctrl.c`, `dp_drm.c`):
+  adapted from LKML `drm/msm/dp` submissions (`lkml.iu.edu/2610.1/02196.html`).
+- Original bugfixes from this repository layered on top (standalone in `upstream-03`, `upstream-04`):
+  1. Fix `dp_display.c` USB-C hot-unplug QMP DP PHY leak (`sink_count != 0`) and
+     `msm_dp_bridge_detect()` `pm_runtime` leak (`plugged_rpm`) breaking SoC deep sleep (`upstream-03`).
+  2. Wake sleeping USB-C DP multiport hubs via `DP_SET_POWER_D0` retry in `dp_panel.c` (`upstream-04`).
+---
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2172,7 +2172,7 @@
+ 	pm_runtime_put(&gpu->pdev->dev);
+ }
+ 
+-void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
++static void a6xx_gmu_destroy(struct a6xx_gpu *a6xx_gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+@@ -2255,7 +2255,7 @@
+ 	return ret;
+ }
+ 
+-int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
++static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ {
+ 	struct platform_device *pdev = of_find_device_by_node(node);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -2308,7 +2308,8 @@
+ 		goto err_mmio;
+ 	}
+ 
+-	if (!device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME)) {
++	if (!device_link_add(gmu->dev, gmu->cxpd,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS)) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+ 	}
+@@ -2341,7 +2342,7 @@
+ 	return ret;
+ }
+ 
+-int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
++static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ {
+ 	struct platform_device *pdev = of_find_device_by_node(node);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -2495,7 +2496,8 @@
+ 		goto err_mmio;
+ 	}
+ 
+-	cx_link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
++	cx_link = device_link_add(gmu->dev, gmu->cxpd,
++				      DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+ 	if (!cx_link) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+@@ -2509,7 +2511,8 @@
+ 	}
+ 
+ 	if (gmu->gmu_mxpd) {
+-		gmu_mx_link = device_link_add(gmu->dev, gmu->gmu_mxpd, DL_FLAG_PM_RUNTIME);
++		gmu_mx_link = device_link_add(gmu->dev, gmu->gmu_mxpd,
++				      DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+ 		if (!gmu_mx_link) {
+ 			ret = -ENODEV;
+ 			goto detach_gmu_mxpd;
+@@ -2583,3 +2586,64 @@
+ 
+ 	return ret;
+ }
++
++static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
++{
++	int (*bind)(struct a6xx_gpu *gpu, struct device_node *node) = of_device_get_match_data(dev);
++	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
++
++	if (WARN_ON(!a6xx_gpu))
++		return -ENODEV;
++
++	return bind(a6xx_gpu, dev->of_node);
++}
++
++static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)
++{
++	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
++
++	a6xx_gmu_destroy(a6xx_gpu);
++	dev_set_drvdata(dev, NULL);
++}
++
++static const struct component_ops a6xx_gmu_bind_ops = {
++	.bind   = a6xx_gmu_bind,
++	.unbind = a6xx_gmu_unbind,
++};
++
++static int a6xx_gmu_probe(struct platform_device *pdev)
++{
++	return component_add(&pdev->dev, &a6xx_gmu_bind_ops);
++}
++
++static void a6xx_gmu_remove(struct platform_device *pdev)
++{
++	component_del(&pdev->dev, &a6xx_gmu_bind_ops);
++}
++
++static const struct of_device_id a6xx_gmu_dt_match[] = {
++	{ .compatible = "qcom,adreno-gmu", .data = a6xx_gmu_pdev_bind },
++	{ .compatible = "qcom,adreno-rgmu", .data = a6xx_gmu_wrapper_pdev_bind },
++	{ .compatible = "qcom,adreno-gmu-wrapper", .data = a6xx_gmu_wrapper_pdev_bind },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a6xx_gmu_dt_match);
++
++static struct platform_driver adreno_gmu_driver = {
++	.probe = a6xx_gmu_probe,
++	.remove = a6xx_gmu_remove,
++	.driver = {
++		.name = "adreno_gmu",
++		.of_match_table = a6xx_gmu_dt_match,
++	},
++};
++
++void __init adreno_gmu_register(void)
++{
++	platform_driver_register(&adreno_gmu_driver);
++}
++
++void __exit adreno_gmu_unregister(void)
++{
++	platform_driver_unregister(&adreno_gmu_driver);
++}
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/devfreq.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_domain.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+ 
+@@ -2329,8 +2330,6 @@
+ 
+ 	a6xx_llc_slices_destroy(a6xx_gpu);
+ 
+-	a6xx_gmu_remove(a6xx_gpu);
+-
+ 	adreno_gpu_cleanup(adreno_gpu);
+ 
+ 	kfree(a6xx_gpu);
+@@ -2678,6 +2677,7 @@
+ 	struct adreno_platform_config *config = pdev->dev.platform_data;
+ 	const struct adreno_info *info = config->info;
+ 	struct device_node *phandle;
++	struct platform_device *gmu_pdev;
+ 	struct a6xx_gpu *a6xx_gpu;
+ 	struct adreno_gpu *adreno_gpu;
+ 	struct msm_gpu *gpu;
+@@ -2712,13 +2712,11 @@
+ 
+ 	adreno_gpu->registers = NULL;
+ 
+-	/* Check if there is a GMU phandle and set it up */
+ 	struct device_node *node __free(device_node) =
+ 		of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
+-	/* FIXME: How do we gracefully handle this? */
+-	BUG_ON(!node);
+-
+-	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
++	WARN_ON(!node);
++	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node,
++							     "qcom,adreno-gmu-wrapper");
+ 
+ 	adreno_gpu->base.hw_apriv =
+ 		!!(info->quirks & ADRENO_QUIRK_HAS_HW_APRIV);
+@@ -2771,15 +2769,6 @@
+ 	if (adreno_is_a618(adreno_gpu) || adreno_is_7c3(adreno_gpu))
+ 		priv->gpu_clamp_to_idle = true;
+ 
+-	if (adreno_has_gmu_wrapper(adreno_gpu) || adreno_has_rgmu(adreno_gpu))
+-		ret = a6xx_gmu_wrapper_init(a6xx_gpu, node);
+-	else
+-		ret = a6xx_gmu_init(a6xx_gpu, node);
+-	if (ret) {
+-		a6xx_destroy(&(a6xx_gpu->base.base));
+-		return ERR_PTR(ret);
+-	}
+-
+ 	adreno_gpu->uche_trap_base = 0x1fffffffff000ull;
+ 
+ 	msm_mmu_set_fault_handler(to_msm_vm(gpu->vm)->mmu, gpu,
+@@ -2795,6 +2784,12 @@
+ 	/* Set up the preemption specific bits and pieces for each ringbuffer */
+ 	a6xx_preempt_init(gpu);
+ 
++	gmu_pdev = of_find_device_by_node(node);
++	if (gmu_pdev) {
++		platform_set_drvdata(gmu_pdev, a6xx_gpu);
++		put_device(&gmu_pdev->dev);
++	}
++
+ 	return gpu;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -295,9 +295,6 @@
+ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+ 
+-int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+-int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+-void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu);
+ void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on);
+ 
+ void a6xx_preempt_init(struct msm_gpu *gpu);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -269,25 +269,37 @@
+ 	.unbind = adreno_unbind,
+ };
+ 
+-static int adreno_probe(struct platform_device *pdev)
++static bool msm_gpu_use_separate_drm_dev(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+ 
+-	if (of_device_is_compatible(node, "amd,imageon") ||
+-	    (msm_separate_gpu_kms_components() && adreno_has_gpu(node)))
+-		return msm_gpu_probe(pdev, &a3xx_ops);
++	return of_device_is_compatible(node, "amd,imageon") ||
++	       (msm_separate_gpu_kms_components() && adreno_has_gpu(node));
++}
++
++static int adreno_probe(struct platform_device *pdev)
++{
++	bool separate = msm_gpu_use_separate_drm_dev(pdev);
++	int ret;
++
++	if (separate) {
++		ret = msm_gpu_probe(pdev);
++		if (ret)
++			return ret;
++	}
++
++	ret = component_add(&pdev->dev, &a3xx_ops);
++	if (ret && separate)
++		msm_gpu_remove(pdev);
+ 
+-	return component_add(&pdev->dev, &a3xx_ops);
++	return ret;
+ }
+ 
+ static void adreno_remove(struct platform_device *pdev)
+ {
+-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+-
+-	if (priv->kms_init)
+-		component_del(&pdev->dev, &a3xx_ops);
+-	else
+-		msm_gpu_remove(pdev, &a3xx_ops);
++	component_del(&pdev->dev, &a3xx_ops);
++	if (msm_gpu_use_separate_drm_dev(pdev))
++		msm_gpu_remove(pdev);
+ }
+ 
+ static void adreno_shutdown(struct platform_device *pdev)
+@@ -424,6 +436,7 @@
+ 		return;
+ 
+ 	platform_driver_register(&adreno_driver);
++	adreno_gmu_register();
+ }
+ 
+ void __exit adreno_unregister(void)
+@@ -431,5 +444,6 @@
+ 	if (skip_gpu)
+ 		return;
+ 
++	adreno_gmu_unregister();
+ 	platform_driver_unregister(&adreno_driver);
+ }
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -678,7 +678,8 @@
+ int adreno_gpu_state_put(struct msm_gpu_state *state);
+ void adreno_show_object(struct drm_printer *p, void **ptr, int len,
+ 		bool *encoded);
+-
++void adreno_gmu_register(void);
++void adreno_gmu_unregister(void);
+ /*
+  * Common helper function to initialize the default address space for arm-smmu
+  * attached targets
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2426,12 +2426,10 @@
+ 			/* training completed successfully */
+ 			break;
+ 		} else if (training_step == DP_TRAINING_1) {
+-			/* link train_1 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			/* Type-C HPD is out of band. Check the AUX transaction. */
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
+-
+ 			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
+ 			if (rc < 0) { /* already in RBR = 1.6G */
+ 				if (msm_dp_ctrl_clock_recovery_any_ok(link_status,
+@@ -2451,12 +2449,10 @@
+ 				}
+ 			}
+ 		} else if (training_step == DP_TRAINING_2) {
+-			/* link train_2 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			/* Type-C HPD is out of band. Check the AUX transaction. */
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
+-
+ 			if (!drm_dp_clock_recovery_ok(link_status,
+ 					ctrl->link->link_params.num_lanes))
+ 				rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
+@@ -2472,6 +2468,14 @@
+ 			msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+ 		}
+ 
++		if (link_train_max_retries == 1) {
++			rc = -ETIMEDOUT;
++			break;
++		}
++		drm_info(ctrl->drm_dev,
++				     "NM14 DP retry step=%u lanes=%u rate=%u\n",
++				     training_step, ctrl->link->link_params.num_lanes,
++				     ctrl->link->link_params.rate);
+ 		rc = msm_dp_ctrl_reinitialize_mainlink(ctrl, panel);
+ 		if (rc) {
+ 			DRM_ERROR("Failed to reinitialize mainlink. rc=%d\n", rc);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -5,6 +5,8 @@
+ 
+ #include <linux/module.h>
+ #include <linux/slab.h>
++#include <linux/workqueue.h>
++#include <drm/drm_probe_helper.h>
+ #include <linux/uaccess.h>
+ #include <linux/debugfs.h>
+ #include <linux/component.h>
+@@ -29,6 +31,10 @@
+ #include "dp_audio.h"
+ #include "dp_debug.h"
+ 
++static bool nm14_dp_hbr2 = true;
++module_param(nm14_dp_hbr2, bool, 0444);
++MODULE_PARM_DESC(nm14_dp_hbr2, "Use HBR2 for two-lane Medion USB-C repeater links");
++
+ static bool psr_enabled = false;
+ module_param(psr_enabled, bool, 0);
+ MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
+@@ -56,6 +62,13 @@
+ 
+ 	struct mutex plugged_lock;
+ 	bool plugged;
++	bool plugged_rpm;
++	bool pm_phy_suspended;
++	/* State serialized by plugged_lock, capacity sampled by mode_valid. */
++	struct work_struct nm14_work;
++	bool nm14_failed;
++	bool nm14_notified;
++	u32 nm14_capacity;
+ 
+ 	struct drm_device *drm_dev;
+ 
+@@ -209,6 +222,56 @@
+ 	complete_all(&dp->audio_comp);
+ }
+ 
++/* External USB-C only. A modeset may be retried inside hotplug handling. */
++static bool nm14_typec(struct msm_dp_display_private *dp)
++{
++	struct drm_connector *conn = dp->msm_dp_display.connector;
++
++	return !dp->msm_dp_display.is_edp && conn &&
++		conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort;
++}
++
++static void nm14_new_sink(struct msm_dp_display_private *dp)
++{
++	lockdep_assert_held(&dp->plugged_lock);
++	dp->nm14_failed = false;
++	dp->nm14_notified = false;
++	WRITE_ONCE(dp->nm14_capacity, 0);
++}
++
++static void nm14_link_work(struct work_struct *work)
++{
++	struct msm_dp_display_private *dp =
++		container_of(work, struct msm_dp_display_private, nm14_work);
++	struct drm_connector *conn = dp->msm_dp_display.connector;
++	bool notify;
++
++	scoped_guard(mutex, &dp->plugged_lock) {
++		if (!dp->nm14_failed || !dp->plugged)
++			return;
++		notify = !dp->nm14_notified;
++		dp->nm14_notified = true;
++	}
++
++	/* Do not nest connection_mutex or fbdev callbacks under plugged_lock. */
++	drm_connector_set_link_status_property(conn, DRM_MODE_LINK_STATUS_BAD);
++	if (notify)
++		drm_kms_helper_connector_hotplug_event(conn);
++}
++
++static void nm14_link_result(struct msm_dp_display_private *dp, int rc)
++{
++	if (!nm14_typec(dp))
++		return;
++
++	guard(mutex)(&dp->plugged_lock);
++	dp->nm14_failed = rc != 0;
++	if (!rc)
++		dp->nm14_notified = false;
++	else if (dp->plugged)
++		schedule_work(&dp->nm14_work);
++}
++
+ static int msm_dp_display_bind(struct device *dev, struct device *master,
+ 			   void *data)
+ {
+@@ -239,6 +302,7 @@
+ 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+ 	struct msm_drm_private *priv = dev_get_drvdata(master);
+ 
++	cancel_work_sync(&dp->nm14_work);
+ 	of_dp_aux_depopulate_bus(dp->aux);
+ 
+ 	msm_dp_aux_unregister(dp->aux);
+@@ -272,6 +336,9 @@
+ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+ {
+ 	struct drm_connector *connector = dp->msm_dp_display.connector;
++	struct msm_dp_link_info *link = &dp->panel->link_info;
++	bool nm14 = nm14_dp_hbr2 && nm14_typec(dp) &&
++		    of_machine_is_compatible("medion,sprchrgd14s1");
+ 	const struct drm_display_info *info = &connector->display_info;
+ 	int rc = 0;
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+@@ -283,10 +350,27 @@
+ 
+ 	dp->link->lttpr_count = msm_dp_display_lttpr_init(dp, dpcd);
+ 
++	/* A cached rate would bypass MAX_LINK_RATE on a new connection. */
++	if (nm14)
++		*link = (struct msm_dp_link_info){};
++
+ 	rc = msm_dp_panel_read_link_caps(dp->panel, connector);
+ 	if (rc)
+ 		goto end;
+ 
++	/*
++	 * HBR3 training repeatedly timed out at the repeater. Advertise the
++	 * working budget before mode validation and bpp selection, so both
++	 * use the same rate as the initial link training. Keep eDP and
++	 * fixed-rate tables untouched.
++	 */
++	if (nm14 && dp->link->lttpr_count > 0 && link->num_lanes == 2 &&
++	    link->rate == 810000 && !link->use_rate_set && !link->rate_set) {
++		link->rate = 540000;
++		dev_info_ratelimited(&dp->msm_dp_display.pdev->dev,
++				     "NM14 USB-C DP: 2 lanes at HBR2\n");
++	}
++
+ 	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+ 	drm_edid_connector_update(connector, drm_edid);
+ 
+@@ -407,22 +491,48 @@
+ 	return 0;
+ }
+ 
+-static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
++static int msm_dp_get_plugged_rpm(struct msm_dp_display_private *dp)
+ {
++	struct platform_device *pdev = dp->msm_dp_display.pdev;
+ 	int ret;
++
++	if (dp->plugged_rpm)
++		return 0;
++
++	ret = pm_runtime_resume_and_get(&pdev->dev);
++	if (ret) {
++		DRM_ERROR("failed to pm_runtime_resume\n");
++		return ret;
++	}
++
++	dp->plugged_rpm = true;
++	return 0;
++}
++
++static void msm_dp_put_plugged_rpm(struct msm_dp_display_private *dp)
++{
+ 	struct platform_device *pdev = dp->msm_dp_display.pdev;
+ 
++	if (!dp->plugged_rpm)
++		return;
++
++	dp->plugged_rpm = false;
++	pm_runtime_put_sync(&pdev->dev);
++}
++
++static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
++{
++	int ret;
++
+ 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+ 	guard(mutex)(&dp->plugged_lock);
+ 
+-	ret = pm_runtime_resume_and_get(&pdev->dev);
+-	if (ret) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
++	ret = msm_dp_get_plugged_rpm(dp);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	msm_dp_aux_enable_xfers(dp->aux, true);
+ 
+@@ -455,10 +565,9 @@
+ 
+ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ {
+-	struct platform_device *pdev = dp->msm_dp_display.pdev;
+-
+ 	guard(mutex)(&dp->plugged_lock);
+ 
++	nm14_new_sink(dp);
+ 	dp->panel->video_test = false;
+ 
+ 	msm_dp_aux_enable_xfers(dp->aux, false);
+@@ -467,15 +576,21 @@
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+-	if (!dp->plugged)
++	if (!dp->plugged) {
++		if (!dp->msm_dp_display.power_on) {
++			dp->link->sink_count = 0;
++			msm_dp_display_host_phy_exit(dp);
++		}
++		msm_dp_put_plugged_rpm(dp);
+ 		return 0;
++	}
+ 
+ 	/* Don't forget modes for eDP */
+ 	if (!dp->msm_dp_display.is_edp)
+ 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
+ 
+-	/* triggered by irq_hdp with sink_count = 0 */
+-	if (dp->link->sink_count == 0)
++	dp->link->sink_count = 0;
++	if (!dp->msm_dp_display.power_on)
+ 		msm_dp_display_host_phy_exit(dp);
+ 
+ 	/*
+@@ -495,10 +610,8 @@
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+-	if (dp->plugged) {
+-		pm_runtime_put_sync(&pdev->dev);
+-		dp->plugged = false;
+-	}
++	dp->plugged = false;
++	msm_dp_put_plugged_rpm(dp);
+ 
+ 	return 0;
+ }
+@@ -520,10 +633,12 @@
+ 	if (!rc) {
+ 		sink_request = dp->link->sink_request;
+ 		drm_dbg_dp(dp->drm_dev, "sink_request=%d\n", sink_request);
+-		if (sink_request & DS_PORT_STATUS_CHANGED)
++		if (sink_request & DS_PORT_STATUS_CHANGED) {
++			nm14_new_sink(dp);
+ 			rc = msm_dp_display_process_hpd_high(dp);
+-		else
++		} else {
+ 			rc = msm_dp_display_handle_irq_hpd(dp);
++		}
+ 	}
+ 
+ 	drm_dbg_dp(dp->drm_dev, "After, type=%d, sink_count=%d\n",
+@@ -637,9 +752,6 @@
+ 
+ 	drm_dbg_dp(dp->drm_dev, "sink_count=%d\n", dp->link->sink_count);
+ 
+-	if (msm_dp_display->is_edp)
+-		msm_dp_hpd_plug_handle(dp);
+-
+ 	rc = pm_runtime_resume_and_get(&msm_dp_display->pdev->dev);
+ 	if (rc) {
+ 		DRM_ERROR("failed to pm_runtime_resume\n");
+@@ -657,11 +769,26 @@
+ 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
+ 	if (rc) {
+ 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
+-		// TODO: schedule drm_connector_set_link_status_property()
+ 		return rc;
+ 	}
+ 
+-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
++	rc = msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
++	if (!rc && nm14_typec(dp)) {
++		const struct msm_dp_link_info *p = &dp->link->link_params;
++		u32 capacity = p->rate * p->num_lanes * 8;
++		u32 need = dp->panel->msm_dp_mode.drm_mode.clock *
++			   dp->panel->msm_dp_mode.bpp;
++
++		if (dp->panel->msm_dp_mode.out_fmt_is_yuv_420)
++			need /= 2;
++		WRITE_ONCE(dp->nm14_capacity, capacity);
++		if (need > capacity) {
++			drm_warn(dp->drm_dev, "NM14 DP payload %u exceeds %u kbit/s\n",
++				 need, capacity);
++			return -ENOSPC;
++		}
++	}
++	return rc;
+ }
+ 
+ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+@@ -792,6 +919,9 @@
+ 	mode_rate_khz = link_pclk_khz * mode_bpp;
+ 	supported_rate_khz = link_info->num_lanes * link_info->rate * 8;
+ 
++	/* Forget any reduced bandwidth on disconnect or downstream change. */
++	supported_rate_khz = min_not_zero(supported_rate_khz,
++					  READ_ONCE(msm_dp_display->nm14_capacity));
+ 	if (mode_rate_khz > supported_rate_khz)
+ 		return MODE_BAD;
+ 
+@@ -958,18 +1088,22 @@
+ 
+ end:
+ 	/*
+-	 * If we detected the DPRX, leave the controller on so that it doesn't
+-	 * lose the state.
++	 * If we detected the DPRX, hold a single plugged_rpm reference so that
++	 * the controller keeps its state, and always drop our own temporary
++	 * detect reference.
+ 	 */
+-	if (!priv->plugged) {
+-		if (phy_deinit) {
++	if (priv->plugged) {
++		msm_dp_get_plugged_rpm(priv);
++	} else {
++		if (!dp->power_on && (phy_deinit || priv->phy_initialized)) {
+ 			msm_dp_aux_enable_xfers(priv->aux, false);
+ 			msm_dp_display_host_phy_exit(priv);
+ 		}
+-
+-		pm_runtime_put_sync(&dp->pdev->dev);
++		msm_dp_put_plugged_rpm(priv);
+ 	}
+ 
++	pm_runtime_put_sync(&dp->pdev->dev);
++
+ 	return status;
+ }
+ 
+@@ -1265,6 +1399,7 @@
+ 	dp->hpd_isr_status = 0;
+ 
+ 	mutex_init(&dp->plugged_lock);
++	INIT_WORK(&dp->nm14_work, nm14_link_work);
+ 
+ 	rc = msm_dp_display_get_io(dp);
+ 	if (rc)
+@@ -1325,9 +1460,13 @@
+ 
+ 	disable_irq(dp->irq);
+ 
++	dp->pm_phy_suspended = false;
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_display_host_phy_exit(dp);
+ 		msm_dp_aux_hpd_disable(dp->aux);
++	} else if (dp->phy_initialized && !dp->msm_dp_display.power_on) {
++		dp->pm_phy_suspended = dp->plugged;
++		msm_dp_display_host_phy_exit(dp);
+ 	}
+ 	msm_dp_display_host_deinit(dp);
+ 
+@@ -1350,6 +1489,10 @@
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_aux_hpd_enable(dp->aux);
+ 		msm_dp_display_host_phy_init(dp);
++	} else if (dp->pm_phy_suspended) {
++		dp->pm_phy_suspended = false;
++		if (dp->plugged)
++			msm_dp_display_host_phy_init(dp);
+ 	}
+ 
+ 	enable_irq(dp->irq);
+@@ -1461,6 +1604,16 @@
+ 
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 
++	/*
++	 * eDP has no HPD-driven plug event; the sink is brought up here
++	 * instead. The downstream panel bridge has powered the panel by now,
++	 * and this must happen before the mode is programmed below, as that
++	 * depends on the sink's link capabilities (e.g. to pick a bpp that the
++	 * link can carry).
++	 */
++	if (msm_dp_display->is_edp)
++		msm_dp_hpd_plug_handle(dp);
++
+ 	crtc = drm_atomic_get_new_crtc_for_encoder(state, msm_dp_display->bridge->encoder);
+ 	if (!crtc)
+ 		return;
+@@ -1485,14 +1638,19 @@
+ 	rc = msm_dp_display_prepare_link(dp);
+ 	if (rc) {
+ 		DRM_ERROR("DP display prepare failed, rc=%d\n", rc);
++		nm14_link_result(dp, rc);
+ 		return;
+ 	}
+ 
+ 	rc = msm_dp_display_enable(dp, dp->panel);
+-	if (rc)
++	if (rc) {
+ 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
++		nm14_link_result(dp, rc);
++		return;
++	}
+ 
+ 	rc = msm_dp_display_post_enable(msm_dp_display);
++	nm14_link_result(dp, rc);
+ 	if (rc) {
+ 		DRM_ERROR("DP display post enable failed, rc=%d\n", rc);
+ 		msm_dp_display_disable(dp, dp->panel);
+@@ -1529,12 +1687,12 @@
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
+ 	/* dongle is still connected but sinks are disconnected */
+-	if (dp->link->sink_count == 0)
++	if (dp->plugged && dp->link->sink_count == 0)
+ 		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
+ 
+ 	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+ 
+-	if (dp->link->sink_count == 0)
++	if (dp->plugged && dp->link->sink_count == 0)
+ 		/* re-init the PHY so that we can listen to Dongle disconnect */
+ 		msm_dp_ctrl_reinit_phy(dp->ctrl);
+ 	else
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -136,6 +136,28 @@
+ 	return 0;
+ }
+ 
++static void msm_edp_bridge_atomic_pre_enable(struct drm_bridge *drm_bridge,
++					     struct drm_atomic_commit *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_crtc_state;
++
++	/*
++	 * When exiting PSR, msm_edp_bridge_atomic_enable() skips the full
++	 * enable sequence, just like msm_edp_bridge_atomic_post_disable()
++	 * skipped the full disable sequence when entering it. The link is
++	 * still up and the mode is unchanged, so skip the pre-enable step too.
++	 */
++	crtc = drm_atomic_get_new_crtc_for_encoder(state, drm_bridge->encoder);
++	if (crtc) {
++		old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
++		if (old_crtc_state && old_crtc_state->self_refresh_active)
++			return;
++	}
++
++	msm_dp_bridge_atomic_pre_enable(drm_bridge, state);
++}
++
+ static void msm_edp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+ 					 struct drm_atomic_commit *state)
+ {
+@@ -276,7 +298,7 @@
+ }
+ 
+ static const struct drm_bridge_funcs msm_edp_bridge_ops = {
+-	.atomic_pre_enable = msm_dp_bridge_atomic_pre_enable,
++	.atomic_pre_enable = msm_edp_bridge_atomic_pre_enable,
+ 	.atomic_enable = msm_edp_bridge_atomic_enable,
+ 	.atomic_disable = msm_edp_bridge_atomic_disable,
+ 	.atomic_post_disable = msm_edp_bridge_atomic_post_disable,
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -12,6 +12,7 @@
+ #include <drm/drm_of.h>
+ #include <drm/drm_print.h>
+ 
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/types.h>
+ #include <asm/byteorder.h>
+@@ -181,7 +182,7 @@
+ 
+ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ {
+-	int rc, max_lttpr_lanes, max_lttpr_rate;
++	int rc, max_lttpr_lanes, max_lttpr_rate, attempt;
+ 	struct msm_dp_panel_private *panel;
+ 	struct msm_dp_link_info *link_info;
+ 	struct msm_dp_link *link;
+@@ -189,7 +190,15 @@
+ 
+ 	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+ 	dpcd = msm_dp_panel->dpcd;
+-	rc = drm_dp_read_dpcd_caps(panel->aux, dpcd);
++	for (attempt = 0; attempt < 10; attempt++) {
++		if (attempt > 0) {
++			drm_dp_dpcd_writeb(panel->aux, DP_SET_POWER, DP_SET_POWER_D0);
++			msleep(50);
++		}
++		rc = drm_dp_read_dpcd_caps(panel->aux, dpcd);
++		if (!rc || (rc != -ETIMEDOUT && rc != -EIO && rc != -EBUSY))
++			break;
++	}
+ 	if (rc)
+ 		return rc;
+ 
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -1097,14 +1097,22 @@
+ static int add_gpu_components(struct device *dev,
+ 			      struct component_match **matchptr)
+ {
+-	struct device_node *np;
++	struct device_node *np, *gmu_np;
+ 
+-	np = of_find_matching_node(NULL, msm_gpu_match);
++	if (of_match_node(msm_gpu_match, dev->of_node))
++		np = of_node_get(dev->of_node);
++	else
++		np = of_find_matching_node(NULL, msm_gpu_match);
+ 	if (!np)
+ 		return 0;
+ 
+-	if (msm_gpu_node_present(np))
++	if (msm_gpu_node_present(np)) {
+ 		drm_of_component_match_add(dev, matchptr, component_compare_of, np);
++		gmu_np = of_parse_phandle(np, "qcom,gmu", 0);
++		if (of_device_is_available(gmu_np))
++			drm_of_component_match_add(dev, matchptr, component_compare_of, gmu_np);
++		of_node_put(gmu_np);
++	}
+ 
+ 	of_node_put(np);
+ 
+@@ -1173,9 +1181,24 @@
+ 	return 0;
+ }
+ 
+-int msm_gpu_probe(struct platform_device *pdev,
+-		  const struct component_ops *ops)
++static int msm_gpu_drm_bind(struct device *dev)
++{
++	return msm_drm_init(dev, &msm_gpu_driver, NULL);
++}
++
++static void msm_gpu_drm_unbind(struct device *dev)
+ {
++	msm_drm_uninit(dev, NULL);
++}
++
++static const struct component_master_ops msm_gpu_drm_ops = {
++	.bind = msm_gpu_drm_bind,
++	.unbind = msm_gpu_drm_unbind,
++};
++
++int msm_gpu_probe(struct platform_device *pdev)
++{
++	struct component_match *match = NULL;
+ 	struct msm_drm_private *priv;
+ 	int ret;
+ 
+@@ -1192,13 +1215,21 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return msm_drm_init(&pdev->dev, &msm_gpu_driver, ops);
++	ret = add_gpu_components(&pdev->dev, &match);
++	if (ret)
++		return ret;
++
++	/* No usable GPU: nothing to bind. */
++	if (!match)
++		return -ENXIO;
++
++	return component_master_add_with_match(&pdev->dev, &msm_gpu_drm_ops,
++					       match);
+ }
+ 
+-void msm_gpu_remove(struct platform_device *pdev,
+-		    const struct component_ops *ops)
++void msm_gpu_remove(struct platform_device *pdev)
+ {
+-	msm_drm_uninit(&pdev->dev, ops);
++	component_master_del(&pdev->dev, &msm_gpu_drm_ops);
+ }
+ 
+ static int __init msm_drm_register(void)
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -527,10 +527,8 @@
+ int msm_kms_pm_prepare(struct device *dev);
+ void msm_kms_pm_complete(struct device *dev);
+ 
+-int msm_gpu_probe(struct platform_device *pdev,
+-		  const struct component_ops *ops);
+-void msm_gpu_remove(struct platform_device *pdev,
+-		    const struct component_ops *ops);
++int msm_gpu_probe(struct platform_device *pdev);
++void msm_gpu_remove(struct platform_device *pdev);
+ int msm_drv_probe(struct device *dev,
+ 	int (*kms_init)(struct drm_device *dev),
+ 	struct msm_kms *kms);
+diff --git a/drivers/gpu/drm/panel/panel-edp.c b/drivers/gpu/drm/panel/panel-edp.c
+--- a/drivers/gpu/drm/panel/panel-edp.c
++++ b/drivers/gpu/drm/panel/panel-edp.c
+@@ -1837,6 +1837,12 @@
+ 	.enable = 200,
+ };
+ 
++/* NM14QX4: keep the panel's proven enable and power-cycle margins. */
++static const struct panel_delay delay_mne007za3_2 = {
++	.unprepare = 2000,
++	.enable = 200,
++};
++
+ static const struct panel_delay delay_200_500_e200 = {
+ 	.hpd_absent = 200,
+ 	.unprepare = 500,
+@@ -2140,6 +2146,7 @@
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x1104, &delay_200_500_e50_d100, "MNB601LS1-4"),
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x110a, &delay_200_500_e50, "PNB601LS1-2"),
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x110d, &delay_200_500_e50, "MNB601LS1-8"),
++	EDP_PANEL_ENTRY('C', 'S', 'W', 0x1431, &delay_mne007za3_2, "MNE007ZA3-2"),
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x143f, &delay_200_500_e50, "MNE007QS3-6"),
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x1448, &delay_200_500_e50, "MNE007QS3-7"),
+ 	EDP_PANEL_ENTRY('C', 'S', 'W', 0x144b, &delay_200_500_e80, "MNE001BS1-4"),

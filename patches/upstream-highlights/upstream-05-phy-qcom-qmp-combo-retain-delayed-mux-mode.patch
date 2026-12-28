@@ -1,0 +1,78 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] phy: qcom-qmp-combo: Retain Type-C mux mode switches delayed by active DP or init_count==0
+
+When a Type-C mode switch arrives while qmp->dp_powered_on is still true (during
+hot-unplug before DRM finishes atomic_disable) or while qmp->init_count == 0,
+qmp_combo_typec_mux_set() returned early and discarded new_mode. Subsequent USB3
+connections could enumerate in a stale mode and fall back to USB 2.0 (480M).
+Cache pending_qmpphy_mode and apply it once qmp_combo_dp_exit() completes, and
+update qmp->qmpphy_mode when init_count == 0.
+---
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2627,6 +2627,8 @@
+ 	struct mutex phy_mutex;
+ 	int init_count;
+ 	enum qmpphy_mode qmpphy_mode;
++	enum qmpphy_mode pending_qmpphy_mode;
++	bool has_pending_mode;
+ 
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
+@@ -4268,6 +4270,8 @@
+ 	return ret;
+ }
+ 
++static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
++
+ static int qmp_combo_dp_exit(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+@@ -4277,6 +4281,18 @@
+ 	qmp_combo_com_exit(qmp, false);
+ 
+ 	qmp->dp_init_count--;
++
++	if (qmp->has_pending_mode && !qmp->dp_powered_on && !qmp->dp_init_count) {
++		enum qmpphy_mode target = qmp->pending_qmpphy_mode;
++
++		qmp->has_pending_mode = false;
++		if (target != qmp->qmpphy_mode) {
++			if (!qmp->init_count)
++				qmp->qmpphy_mode = target;
++			else
++				qmp_combo_reconfigure_phy(qmp, target);
++		}
++	}
+ 
+ 	mutex_unlock(&qmp->phy_mutex);
+ 
+@@ -5158,6 +5174,8 @@
+ 		new_mode = QMPPHY_MODE_USB3_ONLY;
+ 	}
+ 
++	qmp->has_pending_mode = false;
++
+ 	if (new_mode == qmp->qmpphy_mode) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+ 		return 0;
+@@ -5165,12 +5183,16 @@
+ 
+ 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
++		qmp->pending_qmpphy_mode = new_mode;
++		qmp->has_pending_mode = true;
+ 		return 0;
+ 	}
+ 
+ 	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+-	if (!qmp->init_count)
++	if (!qmp->init_count) {
++		qmp->qmpphy_mode = new_mode;
+ 		return 0;
++	}
+ 
+ 	return qmp_combo_reconfigure_phy(qmp, new_mode);
+ }

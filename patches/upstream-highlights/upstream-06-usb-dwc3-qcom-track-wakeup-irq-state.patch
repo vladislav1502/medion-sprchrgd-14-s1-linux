@@ -1,0 +1,62 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] usb: dwc3: qcom: Track and update wakeup IRQs when already runtime-suspended
+
+If dwc3-qcom is already runtime-suspended when system suspend runs with a
+different wakeup policy (!wakeup), disarm previously enabled PDC wakeup IRQs
+instead of returning early with stale wakeup interrupts armed.
+---
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -81,6 +81,7 @@
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	bool			wakeup_irqs_enabled;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+@@ -340,8 +341,21 @@
+ 	u32 val;
+ 	int i, ret;
+ 
+-	if (qcom->is_suspended)
++	if (qcom->is_suspended) {
++		if (dwc3_qcom_is_host(qcom)) {
++			if (!wakeup && qcom->wakeup_irqs_enabled) {
++				dwc3_qcom_disable_interrupts(qcom);
++				qcom->wakeup_irqs_enabled = false;
++			} else if (wakeup && !qcom->wakeup_irqs_enabled) {
++				for (i = 0; i < qcom->num_ports; i++)
++					qcom->ports[i].usb2_speed =
++						dwc3_qcom_read_usb2_speed(qcom, i);
++				dwc3_qcom_enable_interrupts(qcom);
++				qcom->wakeup_irqs_enabled = true;
++			}
++		}
+ 		return 0;
++	}
+ 
+ 	for (i = 0; i < qcom->num_ports; i++) {
+ 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+@@ -362,6 +376,7 @@
+ 		for (i = 0; i < qcom->num_ports; i++)
+ 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
+ 		dwc3_qcom_enable_interrupts(qcom);
++		qcom->wakeup_irqs_enabled = true;
+ 	}
+ 
+ 	qcom->is_suspended = true;
+@@ -377,8 +392,10 @@
+ 	if (!qcom->is_suspended)
+ 		return 0;
+ 
+-	if (dwc3_qcom_is_host(qcom) && wakeup)
++	if (qcom->wakeup_irqs_enabled) {
+ 		dwc3_qcom_disable_interrupts(qcom);
++		qcom->wakeup_irqs_enabled = false;
++	}
+ 
+ 	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
+ 	if (ret < 0)

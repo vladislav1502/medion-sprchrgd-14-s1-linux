@@ -1,0 +1,16 @@
+[Unit]
+Description=NM14 staged SoundWire and AudioReach setup
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=systemd-udev-trigger.service systemd-modules-load.service systemd-pcrphase-initrd.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=25s
+ExecStart=/usr/bin/modprobe reset_gpio
+ExecStart=/usr/bin/modprobe soundwire_qcom
+ExecStart=/usr/bin/modprobe snd_soc_wsa884x
+ExecStart=/usr/bin/modprobe snd_q6apm
+ExecStart=/usr/bin/modprobe q6prm
+ExecStart=/usr/bin/modprobe -a q6prm_clocks q6apm_dai q6apm_lpass_dais
+ExecStart=/usr/bin/modprobe -a snd_soc_wcd938x snd_soc_wcd938x_sdw snd_soc_lpass_wsa_macro snd_soc_lpass_va_macro snd_soc_lpass_rx_macro snd_soc_lpass_tx_macro snd_soc_x1e80100

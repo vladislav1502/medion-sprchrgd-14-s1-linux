@@ -1,0 +1,212 @@
+#!/usr/bin/python3 -I
+"""Load nm14_ec.ko cleanly for one systemd s2idle cycle on NM14QX4 (BIOS 1.03)."""
+import fcntl, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+os.umask(0o077)
+if os.geteuid() != 0:
+    sys.exit("Root erforderlich")
+
+release = os.uname().release
+candidates = [
+    Path(f"/usr/local/lib/medion-ec/{release}/nm14_ec.ko"),
+    Path(f"/usr/lib/modules/{release}/extra/nm14_ec.ko"),
+    Path("/usr/local/lib/medion-ec/nm14_ec.ko"),
+]
+ko = next((p for p in candidates if p.is_file()), candidates[0])
+module = Path("/sys/module/nm14_ec")
+owner = Path("/run/medion-ec-owner")
+wifi_save = Path("/run/medion-wlan-owner")
+kbd_owner = Path("/run/medion-keyboard-owner")
+marker = Path("/var/lib/medion-sleep/deckel-aktiv.json")
+token = os.getenv("INVOCATION_ID", "")
+pci = Path("/sys/bus/pci/devices")
+
+def read(p):
+    return Path(p).read_text().strip()
+
+def lid_closed():
+    for event in Path("/sys/devices/platform/gpio-keys/input").glob("input*/event*"):
+        if int(read(event.parent / "capabilities/sw").split()[-1], 16) & 1:
+            with open("/dev/input/" + event.name, "rb", buffering=0) as ev:
+                return bool(fcntl.ioctl(ev, 0x8001451b, b"\0")[0] & 1)
+    return None
+
+def external():
+    return any(
+        p.parent.name.split("-", 1)[1].startswith(("DP-", "HDMI-", "USB-", "DVI-", "VGA-"))
+        and read(p) == "connected"
+        for p in Path("/sys/class/drm").glob("card*-*/status")
+    )
+
+def wake_ready():
+    return (
+        read("/sys/devices/platform/gpio-keys/power/wakeup") == "enabled"
+        and re.search(r"msmgpio\s+92\s+Edge\s+gpio_keys", read("/proc/interrupts")) is not None
+    )
+
+def sync_dir():
+    marker.parent.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(marker.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def mark():
+    marker.parent.mkdir(mode=0o700, exist_ok=True)
+    data = {
+        "token": token,
+        "boot": read("/proc/sys/kernel/random/boot_id"),
+        "before": int(read("/sys/power/suspend_stats/success")),
+        "time": time.time(),
+    }
+    with marker.open("x") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    sync_dir()
+
+def complete():
+    if not marker.exists():
+        return
+    data = json.loads(marker.read_text())
+    if data["token"] != token or data["boot"] != read("/proc/sys/kernel/random/boot_id"):
+        return
+    if int(read("/sys/power/suspend_stats/success")) <= data["before"]:
+        print("Kein Schlafabschluss. Weitere Deckelversuche gesperrt.")
+        return
+    for _ in range(10):
+        if lid_closed() is False:
+            irq = read("/sys/power/pm_wakeup_irq")
+            if not irq.isdecimal() or not re.search(
+                r"(?m)^\s*" + irq + r":.*msmgpio\s+92\s+Edge\s+gpio_keys",
+                read("/proc/interrupts"),
+            ):
+                print("Aufwachen ohne bestätigtes Deckelsignal. Weitere Deckelversuche gesperrt.")
+                return
+            marker.unlink()
+            sync_dir()
+            print("Schlaf abgeschlossen und Deckel offen")
+            return
+        time.sleep(0.1)
+    print("Aufwachen mit geschlossenem Deckel. Weitere Deckelversuche gesperrt.")
+
+def skip_reason(closed):
+    if read("/sys/class/dmi/id/board_name") != "NM14QX4" or read("/sys/class/dmi/id/bios_version") != "1.03":
+        return "anderes Board oder BIOS"
+    if not ko.is_file():
+        return f"EC-Kernelmodul fehlt ({ko})"
+    if module.exists() or owner.exists():
+        return "Modul bereits geladen oder vorheriger Vorgang offen"
+    if "[none]" not in read("/sys/power/pm_test").split():
+        return "Kernel-Diagnosemodus"
+    if closed is None:
+        return "Deckelzustand unbekannt"
+    if closed:
+        if marker.exists():
+            return "vorheriger Deckelversuch ohne sichere Rückkehr"
+        if external():
+            return "externer Bildschirm angeschlossen"
+        if not wake_ready():
+            return "Deckelsensor nicht als Weckquelle verfügbar"
+    if kbd_owner.exists():
+        return "Tastatur-Rückstellung ausstehend"
+    if read("/sys/bus/i2c/devices/0-003a/power/wakeup") != "enabled":
+        return "Tastatur kann nicht wecken"
+    return ""
+
+def wifi_port():
+    port = pci / "0004:00:00.0"
+    ep = pci / "0004:01:00.0"
+    if not (port / ep.name).samefile(ep):
+        raise RuntimeError("WLAN am falschen PCIe-Port")
+    return port / "power/wakeup", ep
+
+def wifi_before():
+    port, ep = wifi_port()
+    if read(ep / "power/wakeup") != "disabled" or (ep / "driver").resolve().name != "ath12k_wifi7_pci":
+        return
+    if read(port) == "enabled":
+        with wifi_save.open("x") as f:
+            f.write(token)
+        port.write_text("disabled\n")
+
+def wifi_after():
+    if wifi_save.exists() and read(wifi_save) == token:
+        port, _ = wifi_port()
+        port.write_text("enabled\n")
+        wifi_save.unlink()
+
+def keyboard_path():
+    dev = Path("/sys/bus/i2c/devices/0-003a")
+    dt = Path("/sys/firmware/devicetree/base/soc@0/geniqup@bc0000/i2c@b80000/keyboard@3a")
+    if (dev / "of_node").resolve() != dt or (dev / "driver").resolve().name != "i2c_hid_of":
+        raise RuntimeError("Interne Tastatur nicht eindeutig erkannt")
+    return dev / "power/wakeup"
+
+def keyboard_before():
+    path = keyboard_path()
+    if read(path) != "enabled" or lid_closed() is not True or external() or not wake_ready():
+        raise RuntimeError("Deckel, Weckquelle oder Tastatur hat sich geändert")
+    with kbd_owner.open("x") as f:
+        f.write(token)
+    path.write_text("disabled\n")
+
+def keyboard_after():
+    if not kbd_owner.exists() or read(kbd_owner) != token:
+        return
+    path = keyboard_path()
+    path.write_text("enabled\n")
+    kbd_owner.unlink()
+
+def stop():
+    try:
+        keyboard_after()
+    finally:
+        try:
+            wifi_after()
+        except (OSError, RuntimeError) as err:
+            print("WLAN-Rückstellung fehlgeschlagen:", err, file=sys.stderr)
+        if owner.exists() and read(owner) == token:
+            if module.exists():
+                subprocess.run(["/usr/sbin/rmmod", "nm14_ec"], check=True)
+            owner.unlink()
+            complete()
+
+def main(mode):
+    if mode not in ("check", "pre", "post", "probe"):
+        sys.exit("Aufruf: medion-ec {check|pre|post|probe}")
+    if mode != "check" and not re.fullmatch("[0-9a-f]{32}", token):
+        sys.exit("Keine systemd-Aufrufkennung (INVOCATION_ID)")
+    if mode == "post":
+        stop()
+        return
+    closed = lid_closed()
+    reason = skip_reason(closed)
+    if reason:
+        print("EC-Standby übersprungen:", reason)
+        sys.exit(1)
+    if mode == "check":
+        print("EC-Standby bereit – keine Änderung")
+        return
+    armed = mode == "pre"
+    if closed and armed:
+        time.sleep(0.35)
+        if lid_closed() is not True or external() or not wake_ready():
+            sys.exit("Deckelvorgang abgebrochen")
+    with owner.open("x") as f:
+        f.write(token)
+    try:
+        subprocess.run(["/usr/sbin/insmod", str(ko), "trial=" + str(int(armed))], check=True)
+        if armed:
+            wifi_before()
+        if armed and closed:
+            keyboard_before()
+            mark()
+    except Exception:
+        stop()
+        raise
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) == 2 else "")

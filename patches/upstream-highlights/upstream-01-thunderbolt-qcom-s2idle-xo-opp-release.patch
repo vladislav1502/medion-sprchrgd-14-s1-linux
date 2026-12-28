@@ -1,0 +1,443 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] thunderbolt: qcom: Release XO mux clocks & DDR/CX OPP in sleep and add system PM ops
+
+Problem:
+1. Even after entering QCUSB4_ASLEEP, qcom_usb4 kept its 19.2 MHz bi_tcxo mux_clks
+   enabled and its 5 GB/s DDR + CX=256 OPP vote active, completely blocking RPMh
+   AOSD, CXSD, and DDR deep-sleep states during s2idle on Snapdragon X Elite.
+2. System suspend lacked .suspend/.resume callbacks, causing an already runtime-
+   suspended router to cold-boot firmware inside noirq (-EBUSY / 39s hang).
+3. Using DL_FLAG_AUTOREMOVE_SUPPLIER on displayport-controller@ae90000 unbound
+   the entire msm DRM driver (black screen) if thunderbolt_qcom unbound.
+
+Fix & Measured Hardware Result (X1E80100 / Medion SPRCHRGD 14 S1):
+- Release mux_clks and dev_pm_opp_set_opp(dev, NULL) in qcusb4_enter_sleep(),
+  restoring them symmetrically in qcusb4_power_up().
+- Add qcom_usb4_pm_ops keeping QCUSB4_ASLEEP routers asleep across s2idle (0 ms)
+  and suspending active routers in .suspend while workqueues/IRQs run.
+- Switch supplier links to DL_FLAG_STATELESS + devm_add_action_or_reset.
+- Unlocks AOSD 92.0%, CXSD 93.6%, DDR 95.3%, APSS 100.0% (~0.44 W s2idle).
+---
+
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -536,7 +536,7 @@
+ 			break;
+ 		case FW_MSG_SLEEP_DONE:
+ 			complete(&qcusb4->sleep_acked);
+-			dev_err(qcusb4->nhi.dev, "FW Sleep done\n");
++			dev_dbg(qcusb4->nhi.dev, "FW Sleep done\n");
+ 			break;
+ 		case FW_MSG_EXIT_OFFLINE:
+ 			dev_err(qcusb4->nhi.dev, "FW exit offline\n");
+@@ -552,7 +552,7 @@
+ 			break;
+ 		case FW_MSG_SLEEP_READY:
+ 			complete(&qcusb4->sleep_ready);
+-			dev_err(qcusb4->nhi.dev, "FW Sleep ready\n");
++			dev_dbg(qcusb4->nhi.dev, "FW Sleep ready\n");
+ 			break;
+ 		case FW_MSG_TRIGGER:
+ 			if (!payload_size) {
+@@ -1164,12 +1164,12 @@
+ 	u32 val;
+ 	int ret;
+ 
+-	if (cold) {
+-		/* The master clock runs at 19.2 MHz OOTB, give it some more. */
+-		ret = dev_pm_opp_set_level(dev, 3);
+-		if (ret)
+-			return ret;
++	/* The master clock runs at 19.2 MHz OOTB, give it some more. */
++	ret = dev_pm_opp_set_level(dev, 3);
++	if (ret)
++		return ret;
+ 
++	if (cold) {
+ 		/* Make sure the misc resets are released before the clocks come up */
+ 		ret = reset_control_bulk_deassert(NUM_MISC_RESETS, qcusb4->misc_resets);
+ 		if (ret) {
+@@ -1190,13 +1190,13 @@
+ 		goto err_tcsr;
+ 	}
+ 
+-	if (cold) {
+-		ret = clk_bulk_prepare_enable(NUM_MUX_CLKS, qcusb4->mux_clks);
+-		if (ret) {
+-			dev_err_probe(dev, ret, "Couldn't enable mux clocks\n");
+-			goto err_clks;
+-		}
++	ret = clk_bulk_prepare_enable(NUM_MUX_CLKS, qcusb4->mux_clks);
++	if (ret) {
++		dev_err_probe(dev, ret, "Couldn't enable mux clocks\n");
++		goto err_clks;
++	}
+ 
++	if (cold) {
+ 		/* The PHY isn't running yet */
+ 		ret = qcusb4_select_rx_clock_source(qcusb4, false);
+ 		if (ret)
+@@ -1333,16 +1333,14 @@
+ 	if (link)
+ 		phy_power_off(qcusb4->phy);
+ err_mux_clks:
+-	if (cold)
+-		clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
++	clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
+ err_clks:
+ 	qcusb4_clks_disable(qcusb4);
+ err_tcsr:
+ 	if (link)
+ 		qcusb4_tcsr_config(qcusb4, false);
+ err_drop_opp:
+-	if (cold)
+-		dev_pm_opp_set_opp(dev, NULL);
++	dev_pm_opp_set_opp(dev, NULL);
+ 
+ 	return ret;
+ }
+@@ -1734,11 +1732,19 @@
+ 	if (qcusb4->current_state == QCUSB4_LINK)
+ 		phy_power_off(qcusb4->phy);
+ 
++	/*
++	 * Release mux clocks (19.2 MHz bi_tcxo XO votes) and OPP interconnect
++	 * votes (DDR sleep-set bandwidth + CX performance state) while asleep
++	 * so RPMh can enter DDR self-refresh, CXSD, and AOSD during s2idle.
++	 */
++	clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
++
+ 	ret = qcusb4_tcsr_config(qcusb4, false);
+ 	if (ret)
+ 		dev_warn(dev, "Couldn't switch the TCSR to sleep config: %d\n", ret);
+ 
+ 	qcusb4_clks_disable(qcusb4);
++	dev_pm_opp_set_opp(dev, NULL);
+ 
+ 	qcusb4->sleep_from = qcusb4->current_state;
+ 	qcusb4->current_state = QCUSB4_ASLEEP;
+@@ -1769,7 +1775,6 @@
+ 	int ret;
+ 
+ 	if (qcusb4->current_state == QCUSB4_ASLEEP) {
+-		clk_bulk_disable_unprepare(NUM_MUX_CLKS, qcusb4->mux_clks);
+ 		pinctrl_select_state(qcusb4->pinctrl, qcusb4->pinctrl_inactive);
+ 		qcusb4->current_state = QCUSB4_OFF;
+ 	}
+@@ -2099,6 +2104,70 @@
+ 	reinit_completion(&qcusb4->sleep_ready);
+ }
+ 
++static void qcom_usb4_del_device_link(void *data)
++{
++	device_link_del(data);
++}
++
++static bool qcom_usb4_link_node(struct tb_nhi *nhi, struct device_node *np)
++{
++	struct platform_device *pdev;
++	struct device_link *link;
++
++	if (!np || !of_device_is_available(np))
++		return false;
++
++	pdev = of_find_device_by_node(np);
++	if (!pdev)
++		return false;
++
++	/*
++	 * Enforce system-sleep suspend/resume ordering (router resumes before
++	 * tunneled native controllers and suspends after them) without forcing
++	 * the USB4 GDSC awake during non-USB4 runtime activity or unbinding
++	 * DRM/USB consumers if qcom_usb4 unbinds.
++	 */
++	link = device_link_add(&pdev->dev, nhi->dev, DL_FLAG_STATELESS);
++	put_device(&pdev->dev);
++	if (!link)
++		return false;
++
++	if (devm_add_action_or_reset(nhi->dev, qcom_usb4_del_device_link, link))
++		return false;
++
++	dev_dbg(nhi->dev, "created OF sleep link from %s\n", dev_name(&pdev->dev));
++	return true;
++}
++
++static bool qcom_usb4_add_links(struct tb_nhi *nhi)
++{
++	struct qcom_usb4 *qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
++	struct device_node *nhi_np = dev_of_node(nhi->dev);
++	struct device_node *np;
++	bool linked = false;
++
++	if (!nhi_np)
++		return false;
++
++	for_each_node_with_property(np, "usb4-host-interface") {
++		struct device_node *target = of_parse_phandle(np, "usb4-host-interface", 0);
++		bool match = (target == nhi_np);
++
++		of_node_put(target);
++		if (match && qcom_usb4_link_node(nhi, np))
++			linked = true;
++	}
++
++	if (!qcusb4->instance_idx) {
++		np = of_find_node_by_path("/soc@0/display-subsystem@ae00000/displayport-controller@ae90000");
++		if (qcom_usb4_link_node(nhi, np))
++			linked = true;
++		of_node_put(np);
++	}
++
++	return linked;
++}
++
+ const struct tb_nhi_ops qcom_nhi_ops = {
+ 	.suspend_noirq = qcusb4_router_suspend_noirq,
+ 	.resume_noirq = qcusb4_router_resume,
+@@ -2108,6 +2177,7 @@
+ 	.release_ring_irq = qcusb4_ring_release_irq,
+ 	.init_interrupts = qcusb4_init_interrupts,
+ 	.pre_switch_suspend = qcusb4_pre_switch_suspend,
++	.add_links = qcom_usb4_add_links,
+ };
+ 
+ static void qcom_usb4_clear_wake(void *data)
+@@ -2127,11 +2197,6 @@
+ 	typec_switch_unregister(data);
+ }
+ 
+-static void qcom_usb4_del_device_link(void *data)
+-{
+-	device_link_del(data);
+-}
+-
+ static int qcom_usb4_attach_power_domains(struct qcom_usb4 *qcusb4)
+ {
+ 	static const char * const usb4_pd_name[] = { "usb4" };
+@@ -2501,6 +2566,49 @@
+ 		qcusb4_power_off(qcusb4);
+ }
+ 
++/*
++ * An idle router that completed runtime suspend has already
++ * halted its uC and gated its clocks. Removal would cold-load firmware
++ * just to tear it down. For final shutdown only, keep that router asleep.
++ * Never skip cleanup of a live link or a PCIe host.
++ */
++static void qcom_usb4_shutdown(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct tb *tb = platform_get_drvdata(pdev);
++	struct qcom_usb4 *qcusb4;
++	bool idle;
++
++	if (!tb)
++		return;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (!of_machine_is_compatible("medion,sprchrgd14s1") ||
++	    qcusb4->instance_idx || qcusb4->pcie_np)
++		goto remove;
++
++	scoped_guard(mutex, &qcusb4->typec_lock)
++		qcusb4->reconcile_enabled = false;
++	cancel_work_sync(&qcusb4->reconcile_work);
++
++	/* Drain PM transitions without servicing a queued wake request. */
++	__pm_runtime_disable(dev, false);
++	scoped_guard(mutex, &qcusb4->state_lock) {
++		idle = pm_runtime_status_suspended(dev) &&
++		       qcusb4->current_state == QCUSB4_ASLEEP &&
++		       qcusb4->sleep_from == QCUSB4_IDLE &&
++		       !qcusb4_get_desired_state(qcusb4).usb4;
++	}
++	if (idle) {
++		dev_pm_clear_wake_irq(dev);
++		dev_info(dev, "shutdown: leaving idle router asleep\n");
++		return;
++	}
++	pm_runtime_enable(dev);
++remove:
++	qcom_usb4_remove(pdev);
++}
++
+ static const struct qcom_usb4_router_instance_data x1e80100_instances[] = {
+ 	[0] = { .mmio_base = 0x15600000, .usb4v2_capable = false },
+ 	[1] = { .mmio_base = 0x15700000, .usb4v2_capable = false },
+@@ -2532,14 +2640,158 @@
+ };
+ MODULE_DEVICE_TABLE(of, qcom_usb4_of_match_table);
+ 
++/*
++ * Platform NHI system-sleep wrapper for Qualcomm USB4:
++ * 1. If the router is already runtime-suspended (QCUSB4_ASLEEP), leave it
++ *    asleep across s2idle instead of cold-booting firmware inside suspend.
++ * 2. If the router is active, suspend the domain and router during normal
++ *    .suspend while threaded IRQs and control-channel workqueues are still
++ *    alive, avoiding config-space timeouts inside noirq.
++ */
++static int qcom_usb4_pm_suspend(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++	int ret;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	qcusb4->pm_kept_asleep = false;
++	qcusb4->pm_suspended_early = false;
++
++	scoped_guard(mutex, &qcusb4->typec_lock)
++		qcusb4->reconcile_enabled = false;
++	cancel_work_sync(&qcusb4->reconcile_work);
++
++	if (pm_runtime_status_suspended(dev)) {
++		qcusb4->pm_kept_asleep = true;
++		return 0;
++	}
++
++	if (nhi_pm_ops.runtime_suspend) {
++		ret = nhi_pm_ops.runtime_suspend(dev);
++		if (ret) {
++			scoped_guard(mutex, &qcusb4->typec_lock)
++				qcusb4->reconcile_enabled = true;
++			return ret;
++		}
++		qcusb4->pm_suspended_early = true;
++		return 0;
++	}
++
++	return nhi_pm_ops.suspend ? nhi_pm_ops.suspend(dev) : 0;
++}
++
++static int qcom_usb4_pm_suspend_noirq(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (qcusb4->pm_kept_asleep || qcusb4->pm_suspended_early)
++		return 0;
++
++	return nhi_pm_ops.suspend_noirq ? nhi_pm_ops.suspend_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_resume_noirq(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++	if (qcusb4->pm_kept_asleep || qcusb4->pm_suspended_early)
++		return 0;
++
++	return nhi_pm_ops.resume_noirq ? nhi_pm_ops.resume_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_resume(struct device *dev)
++{
++	struct tb *tb = dev_get_drvdata(dev);
++	struct qcom_usb4 *qcusb4;
++	int ret = 0;
++
++	if (!tb)
++		return 0;
++
++	qcusb4 = container_of(tb->nhi, struct qcom_usb4, nhi);
++
++	if (qcusb4->pm_suspended_early) {
++		qcusb4->pm_suspended_early = false;
++		if (nhi_pm_ops.runtime_resume)
++			ret = nhi_pm_ops.runtime_resume(dev);
++	} else if (qcusb4->pm_kept_asleep) {
++		qcusb4->pm_kept_asleep = false;
++	}
++
++	scoped_guard(mutex, &qcusb4->typec_lock) {
++		qcusb4->reconcile_enabled = true;
++		if (qcusb4->desired_state.usb4 ||
++		    qcusb4->current_state == QCUSB4_LINK)
++			queue_work(qcusb4->wq, &qcusb4->reconcile_work);
++	}
++
++	return ret;
++}
++
++static void qcom_usb4_pm_complete(struct device *dev)
++{
++	if (!pm_runtime_status_suspended(dev) && nhi_pm_ops.complete)
++		nhi_pm_ops.complete(dev);
++}
++
++static int qcom_usb4_pm_freeze_noirq(struct device *dev)
++{
++	return nhi_pm_ops.freeze_noirq ? nhi_pm_ops.freeze_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_thaw_noirq(struct device *dev)
++{
++	return nhi_pm_ops.thaw_noirq ? nhi_pm_ops.thaw_noirq(dev) : 0;
++}
++
++static int qcom_usb4_pm_runtime_suspend(struct device *dev)
++{
++	return nhi_pm_ops.runtime_suspend ? nhi_pm_ops.runtime_suspend(dev) : 0;
++}
++
++static int qcom_usb4_pm_runtime_resume(struct device *dev)
++{
++	return nhi_pm_ops.runtime_resume ? nhi_pm_ops.runtime_resume(dev) : 0;
++}
++
++static const struct dev_pm_ops qcom_usb4_pm_ops = {
++	.suspend = qcom_usb4_pm_suspend,
++	.resume = qcom_usb4_pm_resume,
++	.suspend_noirq = qcom_usb4_pm_suspend_noirq,
++	.resume_noirq = qcom_usb4_pm_resume_noirq,
++	.freeze_noirq = qcom_usb4_pm_freeze_noirq,
++	.thaw_noirq = qcom_usb4_pm_thaw_noirq,
++	.restore_noirq = qcom_usb4_pm_resume_noirq,
++	.poweroff = qcom_usb4_pm_suspend,
++	.poweroff_noirq = qcom_usb4_pm_suspend_noirq,
++	.complete = qcom_usb4_pm_complete,
++	.runtime_suspend = qcom_usb4_pm_runtime_suspend,
++	.runtime_resume = qcom_usb4_pm_runtime_resume,
++};
++
+ static struct platform_driver qcom_usb4_driver = {
+ 	.probe = qcom_usb4_probe,
+ 	.remove = qcom_usb4_remove,
+-	.shutdown = qcom_usb4_remove,
++	.shutdown = qcom_usb4_shutdown,
+ 	.driver = {
+ 		.name = "qcom_usb4",
+ 		.of_match_table = qcom_usb4_of_match_table,
+-		.pm = &nhi_pm_ops,
++		.pm = &qcom_usb4_pm_ops,
+ 	},
+ };
+ MODULE_DESCRIPTION("Qualcomm USB4 driver");
+diff --git a/drivers/thunderbolt/qcom.h b/drivers/thunderbolt/qcom.h
+--- a/drivers/thunderbolt/qcom.h
++++ b/drivers/thunderbolt/qcom.h
+@@ -155,6 +155,10 @@
+ 	u32 router_cs_5_val;
+ 	u32 lane0_cs_19_val;
+ 	u32 last_lfps_state;
++
++	/* System sleep state tracking */
++	bool pm_kept_asleep;
++	bool pm_suspended_early;
+ };
+ 
+ struct qcom_usb4_router_instance_data {

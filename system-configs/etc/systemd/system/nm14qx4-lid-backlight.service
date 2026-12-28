@@ -1,0 +1,28 @@
+[Unit]
+Description=NM14QX4 Tastaturbeleuchtung bei geschlossenem Deckel / externem Bildschirm
+After=systemd-logind.service
+Wants=systemd-logind.service
+ConditionPathExists=/dev/i2c-2
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/nm14qx4-lid-backlight
+ExecStopPost=/usr/local/libexec/nm14qx4-lid-backlight reset
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectHome=yes
+ProtectSystem=strict
+RuntimeDirectory=nm14qx4-lid-backlight
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/i2c-2 rw
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

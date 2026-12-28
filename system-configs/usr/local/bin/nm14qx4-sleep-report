@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+"""Suspend diagnostics for the NM14QX4. No audio, screen or keyboard data."""
+from pathlib import Path
+import json,time,sys,os,re
+os.umask(0o077)
+if os.geteuid()!=0:sys.exit('Bitte mit sudo ausführen.')
+state=Path('/var/lib/medion-sleep')
+pending=state/'pending.json'
+reports=state/'cycles.jsonl'
+def read(p):
+    try:return Path(p).read_text().strip()
+    except OSError:return ''
+def number(p):
+    s=read(p)
+    return int(s) if s.isdigit() else None
+import struct
+def build_id(data):
+    off=0
+    while off+12<=len(data):
+        namelen,size,t=struct.unpack_from('<III',data,off)
+        off+=12
+        name=data[off:off+namelen]
+        off+=(namelen+3)&~3
+        desc=data[off:off+size]
+        off+=(size+3)&~3
+        if name==b'GNU\0' and t==3 and len(desc)==20:
+            return desc.hex()
+    return ''
+def kernel_id():
+    try:return build_id(Path('/sys/kernel/notes').read_bytes())
+    except (OSError,struct.error):return ''
+def hwstate():
+    # Only SW_LID via the gpio-keys switch, no key events.
+    import fcntl
+    lid=None
+    for p in Path('/sys/devices/platform/gpio-keys/input').glob('input*/event*'):
+        try:
+            if not int(read(p.parent/'capabilities/sw').split()[-1],16)&1: continue
+            with open('/dev/input/'+p.name,'rb', buffering=0) as ev:
+                lid=bool(fcntl.ioctl(ev,0x8001451b,b'\x00')[0]&1)
+            break
+        except (OSError,ValueError,IndexError): pass
+    lines=read('/proc/interrupts').splitlines()
+    sources={}
+    for l in lines:
+        m=re.match(r'\s*(\d+):.*?msmgpio\s+(\d+)\s+\w+\s+(\S+)',l)
+        if not m:continue
+        pin,driver=m[2],m[3]
+        name={('92','gpio_keys'):'Deckel',('67','hid-over-i2c'):'Tastatur',('3','hid-over-i2c'):'Touchpad'}.get((pin,driver))
+        if name:sources[m[1]]=name
+    for row in lines:
+        hit=re.match(r'\s*(\d+):.*?\bPDC\s+(\d+)\s+\w+\s+(\w+)',row)
+        if hit and hit[3] in ('dp_hs_phy_irq','dm_hs_phy_irq','ss_phy_irq'):
+            sources[hit[1]]=f'USB {hit[3]} (PDC {hit[2]})'
+    for row in lines:
+        hit=re.match(r'\s*(\d+):.*?\bPDC\s+(\d+)\s+\w+\s+(\w+)',row)
+        if hit and hit[3] in ('dp_hs_phy_irq','dm_hs_phy_irq','ss_phy_irq'):
+            sources[hit[1]]=f'USB {hit[3]} (PDC {hit[2]})'
+    display=next((read(p) for p in Path('/sys/class/drm').glob('card*-eDP-1/enabled')),None)
+    return dict(build_id=kernel_id(),lid_closed=lid,panel=display,irq_names=sources,pm_async=number('/sys/power/pm_async'),pm_test=read('/sys/power/pm_test'))
+def flushdir():
+    fd=os.open(state,os.O_DIRECTORY|os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+def preserve():
+    # Keep any earlier pending record, even from a previous boot.
+    if pending.exists():
+        pending.rename(state/('abbruch-%d.json'%time.time_ns()))
+        flushdir()
+def begin(a):
+    import tempfile
+    state.mkdir(mode=0o700,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=state,delete=False,mode='w') as f:
+        json.dump(a,f)
+        f.flush()
+        os.fsync(f.fileno())
+    preserve()
+    os.replace(f.name,pending)
+    flushdir()
+def finish(b):
+    a=json.loads(pending.read_text())
+    if a['boot']!=b['boot']:
+        preserve()
+        return
+    line=delta(a,b)
+    with reports.open('a') as f:
+        f.write(json.dumps([a,b])+'\n')
+        f.flush()
+        os.fsync(f.fileno())
+    print(line)
+    pending.unlink()
+    flushdir()
+def context(a):
+    lid={True:'geschlossen',False:'offen',None:'unbekannt'}.get(a.get('lid_closed'))
+    return f"Deckel {lid}, eDP {a.get('panel') or 'unbekannt'}"
+def depths():
+    # Separate power-domain idle statistics from system-sleep counters.
+    out={}
+    base=Path('/sys/kernel/debug/pm_genpd')
+    for name in ['gpu_cx_gdsc','gpu_gx_gdsc','power-domain-system']+[
+            'power-domain-cpu-cluster'+str(i) for i in range(3)]:
+        rows=read(base/name/'idle_states').splitlines()
+        if not rows or rows[0].split()!=['State','Time(ms)','Usage','Rejected','Above','Below','S2idle']:
+            continue
+        for line in rows[1:]:
+            a=line.split()
+            if len(a)==7 and all(x.isdecimal() for x in a[1:]):
+                out[name+'/'+a[0]]=[int(a[k]) for k in (1,2,6)]
+    return out
+def depths():
+    # Separate power-domain idle statistics from system-sleep counters.
+    out={}
+    base=Path('/sys/kernel/debug/pm_genpd')
+    for name in ['gpu_cx_gdsc','gpu_gx_gdsc','power-domain-system']+[
+            'power-domain-cpu-cluster'+str(i) for i in range(3)]:
+        rows=read(base/name/'idle_states').splitlines()
+        if not rows or rows[0].split()!=['State','Time(ms)','Usage','Rejected','Above','Below','S2idle']:
+            continue
+        for line in rows[1:]:
+            a=line.split()
+            if len(a)==7 and all(x.isdecimal() for x in a[1:]):
+                out[name+'/'+a[0]]=[int(a[k]) for k in (1,2,6)]
+    return out
+def sample():
+    p='/sys/class/power_supply/qcom-battmgr-bat/'
+    q={}
+    counts={}
+    for name in ['aosd','cxsd','ddr','apss','adsp','cdsp','display','gpu','wpss']:
+        s=read('/sys/kernel/debug/qcom_stats/'+name)
+        m=re.search(r'Accumulated Duration: (\d+)',s)
+        if m:q[name]=int(m[1])
+        if name in ('aosd','cxsd','ddr','apss'):
+            c=re.search(r'^Count: (\d{1,10})$',s,re.M)
+            if c:counts[name]=int(c[1])
+    hw=hwstate()
+    hw['depths']=depths()
+    hw['typec_partner']=bool(list(Path('/sys/class/typec').glob('port*-partner')))
+    hw['depths']=depths()
+    hw['typec_partner']=bool(list(Path('/sys/class/typec').glob('port*-partner')))
+    if counts:
+        hw['qcount']=counts
+    row=read('/sys/kernel/debug/pm_genpd/power-domain-system/idle_states').splitlines()
+    ss=next((x.split() for x in row if x.startswith('S0 ')),[])
+    return dict(boot=read('/proc/sys/kernel/random/boot_id'),kernel=os.uname().release,wall=time.time(),elapsed=time.clock_gettime(time.CLOCK_BOOTTIME),awake=time.monotonic(),energy=number(p+'energy_now'),full=number(p+'energy_full'),status=read(p+'status'),mode=read('/sys/power/mem_sleep'),success=number('/sys/power/suspend_stats/success'),irq=read('/sys/power/pm_wakeup_irq'),ss3=int(ss[-1]) if len(ss)==7 and ss[-1].isdigit() else None,q=q,**hw)
+def delta(a,b):
+    if a['boot']!=b['boot']:return 'Kein vollständiger Zyklus im selben Start.'
+    dur=(b['elapsed']-a['elapsed'])-(b['awake']-a['awake'])
+    if dur<0.5 or b['success']==a['success']:return 'Kein bestätigter Schlafzyklus.'
+    lines=[time.strftime('%Y-%m-%d %H:%M',time.localtime(b['wall']))+'  '+b['kernel']+'  '+b['mode'],f"Schlaf {dur:.1f} s, Weck-IRQ {b['irq'] or 'unbekannt'}"]
+    if b.get('build_id'):
+        lines.append('Kernel-Build '+b['build_id'][:12])
+    if 'lid_closed' in a:
+        lines.append('Vorher '+context(a)+' | nachher '+context(b))
+        if b['irq'] in b.get('irq_names',{}):
+            lines.append('Weckquelle '+b['irq_names'][b['irq']])
+    if a['status']==b['status']=='Discharging' and a['full'] and None not in [a['energy'],b['energy']]:
+        loss=a['energy']-b['energy']
+        lines.append(f'Akkuänderung {-loss/1000:+.0f} mWh')
+        if dur>=600 and loss>0:
+            lines.append(f'Mittelwert {loss*3.6/dur:.0f} mW, {loss*360000/(a["full"]*dur):.2f} % pro Stunde')
+        else:lines.append('Zu kurz oder keine messbare Entladung für eine verlässliche Rate.')
+    else:lines.append('Keine durchgehende Akkuentladung belegt.')
+    if None not in (a['ss3'],b['ss3']):lines.append(f"Systemdomäne SS3, Änderung des S2idle-Zählers {b['ss3']-a['ss3']}")
+    times=[]
+    for n,v in a['q'].items():
+        if n in b['q'] and b['q'][n]>=v:
+            t=(b['q'][n]-v)/19200000
+            if t<=dur+10:times.append(f'{n} {t:.1f} s')
+    if times:lines.append('Qualcomm-Zähler einschließlich Übergängen  '+', '.join(times))
+    entries=[]
+    for n,v in a.get('qcount',{}).items():
+        end=b.get('qcount',{}).get(n)
+        if end is not None and end>=v and n in a['q'] and b['q'].get(n,-1)>=a['q'][n]:
+            entries.append(f'{n.upper()} +{end-v}')
+    if entries:lines.append('Eintritte in Qualcomm-Stromsparzustände  '+', '.join(entries))
+    for key,pre in a.get('depths',{}).items():
+        post=b.get('depths',{}).get(key)
+        if post is None or any(y<x for x,y in zip(pre,post)):continue
+        ms,entries,s2idle=[y-x for x,y in zip(pre,post)]
+        label=key.replace('power-domain-cpu-cluster','CPU-Cluster ').replace('power-domain-system','System').replace('gpu_gx_gdsc','GPU GX').replace('gpu_cx_gdsc','GPU CX')
+        lines.append(f'{label}  {ms/1000:.2f} s, Eintritte +{entries}, S2idle +{s2idle}')
+    if 'typec_partner' in a and 'typec_partner' in b:
+        lines.append('USB-C-Partner vorher/nachher  '+' / '.join('ja' if w['typec_partner'] else 'nein' for w in (a,b)))
+    return '\n'.join(lines)
+action=sys.argv[1:] or ['report']
+if action==['--tiefenstatus']:
+    a=sample()
+    print('Zähler seit dem Start, einschließlich normaler Laufzeit')
+    for k,(ms,n,sl) in sorted(a['depths'].items()):
+        print(f'{k}  {ms/1000:.2f} s, Eintritte {n}, S2idle {sl}')
+    print('Abgeschlossene Schlafzyklen',a['success'])
+    print('Deckelschutz', 'gesperrt' if (state/'deckel-aktiv.json').exists() else 'frei')
+elif action==['--tiefenstatus']:
+    a=sample()
+    print('Zähler seit dem Start, einschließlich normaler Laufzeit')
+    for k,(ms,n,sl) in sorted(a['depths'].items()):
+        print(f'{k}  {ms/1000:.2f} s, Eintritte {n}, S2idle {sl}')
+    print('Abgeschlossene Schlafzyklen',a['success'])
+    print('Deckelschutz', 'gesperrt' if (state/'deckel-aktiv.json').exists() else 'frei')
+elif action==['--test']:
+    a=sample()
+    print('Messquellen',a['kernel'],a['mode'],a['status'],sorted(a['q']),'SS3',a['ss3'])
+    a.update(status='Discharging',energy=50000000,full=60000000,success=0)
+    b=dict(a,elapsed=a['elapsed']+3600,energy=49700000,success=1)
+    assert '300 mW, 0.50 %' in delta(a,b)
+    assert 'mW,' not in delta(a,dict(b,status='Full'))
+    assert 'bestätigter' in delta(a,a)
+    print('Rechentest bestanden.')
+elif action==['pre']:
+    begin(sample())
+elif action==['post'] and pending.exists():
+    finish(sample())
+elif action==['report']:
+    if reports.exists():
+        for row in reports.read_text().splitlines()[-5:]:print(delta(*json.loads(row))+'\n')
+    else:print('Noch kein abgeschlossener Schlafzyklus gemessen.')
+    for p in sorted(state.glob('abbruch-*.json'),key=lambda f:f.stat().st_mtime)[-5:]:
+        try:
+            a=json.loads(p.read_text())
+            print('Früherer Versuch ohne Abschluss',time.strftime('%Y-%m-%d %H:%M',time.localtime(a['wall'])),context(a))
+        except (OSError,KeyError,ValueError):pass
+    if pending.exists():print('Ein Start des Schlafmodus ohne Abschluss wurde vermerkt.')
+else:sys.exit(2)

@@ -1,0 +1,124 @@
+#!/usr/bin/python3 -I
+"""Temporarily disarm non-lid wakeup sources during one closed-lid s2idle cycle on NM14QX4."""
+import fcntl, json, os, re, sys
+from pathlib import Path
+
+os.umask(0o077)
+if os.geteuid() != 0:
+    sys.exit(1)
+
+def read(p):
+    return Path(p).read_text().strip()
+
+if read("/sys/class/dmi/id/board_name") != "NM14QX4":
+    sys.exit(0)
+
+state = Path("/run/nm14qx4-wake-sources.json")
+token = os.getenv("INVOCATION_ID", "")
+usb = Path("/sys/bus/platform/devices/a200000.usb")
+multi = Path("/sys/bus/platform/devices/a400000.usb")
+usbc = Path("/sys/bus/platform/devices/a600000.usb")
+usb4_plat = Path("/sys/bus/platform/devices/15600000.usb4-router")
+usb4_dom = Path("/sys/bus/thunderbolt/devices/domain0")
+usb4_host = Path("/sys/bus/thunderbolt/devices/0-0")
+ucsi01 = Path("/sys/class/power_supply/ucsi-source-psy-pmic_glink.ucsi.01")
+i2c = Path("/sys/bus/i2c/devices")
+
+def require(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+def lid_closed():
+    for event in Path("/sys/devices/platform/gpio-keys/input").glob("input*/event*"):
+        if int(read(event.parent / "capabilities/sw").split()[-1], 16) & 1:
+            with open("/dev/input/" + event.name, "rb", buffering=0) as ev:
+                return bool(fcntl.ioctl(ev, 0x8001451b, b"\0")[0] & 1)
+    return None
+
+def wake_ready():
+    return (
+        read("/sys/devices/platform/gpio-keys/power/wakeup") == "enabled"
+        and re.search(r"msmgpio\s+92\s+Edge\s+gpio_keys", read("/proc/interrupts")) is not None
+    )
+
+def hid(name, addr):
+    dt_base = Path("/sys/firmware/devicetree/base/soc@0/geniqup@bc0000/i2c@b80000")
+    item = next(
+        (x for x in i2c.glob("*-" + addr.zfill(4)) if (x / "of_node").resolve() == dt_base / f"{name}@{addr}"),
+        None,
+    )
+    require(item is not None and (item / "driver").resolve().name == "i2c_hid_of", f"{name} not matched")
+    return item / "power/wakeup"
+
+def opt_wake(base_path):
+    w = base_path / "power/wakeup"
+    return w if w.exists() else None
+
+def targets():
+    require(read(hid("keyboard", "3a")) == "enabled" and wake_ready(), "Keyboard or lid wake not ready")
+    out = {"Touchpad": hid("touchpad", "2c")}
+    if usb.exists() and (usb / "power/wakeup").exists():
+        out["Camera"] = usb / "power/wakeup"
+    closed = lid_closed() is True
+    if closed:
+        for k, bp in (
+            ("USB-Hub", multi),
+            ("USB-C", usbc),
+            ("USB4-Router", usb4_plat),
+            ("USB4-Domain", usb4_dom),
+            ("USB4-Host", usb4_host),
+            ("UCSI-01", ucsi01),
+        ):
+            w = opt_wake(bp)
+            if w is not None:
+                out[k] = w
+    return out
+
+def restore():
+    if not state.exists():
+        return
+    data = json.loads(state.read_text())
+    require(data["id"] == token, "Mismatched systemd invocation")
+    lookup = {
+        "Touchpad": lambda: hid("touchpad", "2c"),
+        "Camera": lambda: opt_wake(usb),
+        "USB-Hub": lambda: opt_wake(multi),
+        "USB-C": lambda: opt_wake(usbc),
+        "USB4-Router": lambda: opt_wake(usb4_plat),
+        "USB4-Domain": lambda: opt_wake(usb4_dom),
+        "USB4-Host": lambda: opt_wake(usb4_host),
+        "UCSI-01": lambda: opt_wake(ucsi01),
+    }
+    errors = []
+    for key in data["changed"]:
+        try:
+            path = lookup[key]()
+            if path is None:
+                continue
+            path.write_text("enabled\n")
+        except Exception as e:
+            errors.append(f"{key}: {e}")
+    state.unlink(missing_ok=True)
+    require(not errors, repr(errors))
+
+def main(mode):
+    if mode == "check":
+        print({k: read(v) for k, v in targets().items()})
+        return
+    require(re.fullmatch("[a-f0-9]{32}", token) and mode in ("pre", "post"), "Missing systemd INVOCATION_ID")
+    if mode == "post":
+        restore()
+        return
+    paths = targets()
+    changed = [k for k, p in paths.items() if read(p) == "enabled"]
+    with state.open("x") as f:
+        json.dump({"id": token, "changed": changed}, f)
+    try:
+        for key in changed:
+            paths[key].write_text("disabled\n")
+    except BaseException:
+        restore()
+        raise
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "")

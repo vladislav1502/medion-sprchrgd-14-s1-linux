@@ -1,0 +1,41 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] ASoC: codecs: wcd938x: Mark MBHC HPH type and impedance controls read-only volatile
+
+HPH Type and HPHL/HPHR Impedance kcontrols have no .put handler, causing
+alsactl restore / userspace mixer state writers to fail with -EINVAL/-EPERM.
+Mark them SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE.
+---
+
+diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -2528,16 +2528,23 @@
+ 	return 0;
+ }
+ 
++#define WCD938X_SOC_SINGLE_RO_EXT(xname, xshift, xmax, xhandler_get) \
++{	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = (xname), \
++	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE, \
++	.info = snd_soc_info_volsw, \
++	.get = (xhandler_get), \
++	.private_value = SOC_SINGLE_VALUE(0, xshift, 0, xmax, 0, 0) }
++
+ static const struct snd_kcontrol_new hph_type_detect_controls[] = {
+-	SOC_SINGLE_EXT("HPH Type", 0, 0, WCD_MBHC_HPH_STEREO, 0,
+-		       wcd938x_get_hph_type, NULL),
++	WCD938X_SOC_SINGLE_RO_EXT("HPH Type", 0, WCD_MBHC_HPH_STEREO,
++				  wcd938x_get_hph_type),
+ };
+ 
+ static const struct snd_kcontrol_new impedance_detect_controls[] = {
+-	SOC_SINGLE_EXT("HPHL Impedance", 0, 0, INT_MAX, 0,
+-		       wcd938x_hph_impedance_get, NULL),
+-	SOC_SINGLE_EXT("HPHR Impedance", 0, 1, INT_MAX, 0,
+-		       wcd938x_hph_impedance_get, NULL),
++	WCD938X_SOC_SINGLE_RO_EXT("HPHL Impedance", 0, INT_MAX,
++				  wcd938x_hph_impedance_get),
++	WCD938X_SOC_SINGLE_RO_EXT("HPHR Impedance", 1, INT_MAX,
++				  wcd938x_hph_impedance_get),
+ };
+ 
+ static int wcd938x_mbhc_init(struct snd_soc_component *component)

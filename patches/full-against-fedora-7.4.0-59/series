@@ -1,0 +1,9 @@
+01-dts-qcom-x1e80100-medion-nm14qx4.patch
+02-usb4-thunderbolt-qcom-host-router-and-deep-sleep.patch
+03-drm-msm-dp-adreno-hotplug-and-hub-wake.patch
+04-usb-typec-phy-qmp-combo-ps883x-dwc3-xhci.patch
+05-tpm-qcom-spss-glink-nvm-measured-boot.patch
+06-media-qcom-iris-hardware-video-decode.patch
+07-asoc-qcom-audioreach-wcd938x.patch
+08-wifi-ath12k-wcn7850-suspend-and-qmi.patch
+09-pmdomain-rpmhpd-pinctrl-arch-timer-core.patch

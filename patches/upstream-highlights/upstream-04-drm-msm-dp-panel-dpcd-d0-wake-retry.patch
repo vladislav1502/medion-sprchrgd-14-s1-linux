@@ -1,0 +1,46 @@
+From: Open-Source Contributors <vladislav1502@users.noreply.github.com>
+Subject: [PATCH] drm/msm/dp: Wake sleeping USB-C DP branch devices with DP_SET_POWER_D0 on DPCD read
+
+Several USB-C DisplayPort Alt-Mode multiport hubs
+power down their internal DPRX until nudged via DP_SET_POWER_D0, causing initial
+drm_dp_read_dpcd_caps() to fail with -ETIMEDOUT/-EIO. Send DP_SET_POWER_D0 with
+a short 50 ms settle on retry in msm_dp_panel_read_dpcd().
+---
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -12,6 +12,7 @@
+ #include <drm/drm_of.h>
+ #include <drm/drm_print.h>
+ 
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/types.h>
+ #include <asm/byteorder.h>
+@@ -181,7 +182,7 @@
+ 
+ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ {
+-	int rc, max_lttpr_lanes, max_lttpr_rate;
++	int rc, max_lttpr_lanes, max_lttpr_rate, attempt;
+ 	struct msm_dp_panel_private *panel;
+ 	struct msm_dp_link_info *link_info;
+ 	struct msm_dp_link *link;
+@@ -189,7 +190,15 @@
+ 
+ 	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+ 	dpcd = msm_dp_panel->dpcd;
+-	rc = drm_dp_read_dpcd_caps(panel->aux, dpcd);
++	for (attempt = 0; attempt < 10; attempt++) {
++		if (attempt > 0) {
++			drm_dp_dpcd_writeb(panel->aux, DP_SET_POWER, DP_SET_POWER_D0);
++			msleep(50);
++		}
++		rc = drm_dp_read_dpcd_caps(panel->aux, dpcd);
++		if (!rc || (rc != -ETIMEDOUT && rc != -EIO && rc != -EBUSY))
++			break;
++	}
+ 	if (rc)
+ 		return rc;
+ 
