@@ -81,6 +81,22 @@ Jeder der 9 Themen-Patches weist seine Upstream-Quellen auch direkt im Datei-Hea
 
 ---
 
+## 5. Wi-Fi® 7 (`WCN7850` / `ath12k_wifi7`) Post-Standby `Zone DMA`-Reserve & Selbstheilung
+
+- **Fehlerbild im Langzeitbetrieb:** Nach mehrstündiger Nutzung (stark gefüllter Dateisystem-Pagecache) wacht das Notebook aus `s2idle` auf, findet jedoch keinerlei WLAN-Netze mehr (selbst mehrmaliges Aus-/Einschalten von WLAN im Desktop stellt die Funktion nicht wieder her).
+- **Technische Ursache im Kernel (`drivers/net/wireless/ath/ath12k/dp.c`):**
+  1. Beim Übergang in den Standby bzw. Firmware-Reinit gibt `ath12k_dp_srng_common_cleanup()` vier je **`2 MiB` (`order: 9`)** große, physisch zusammenhängende DMA-Ringpuffer (`tcl_comp_ring`) frei.
+  2. Beim Aufwachen (`dpm_resume()` → `wiphy_resume()` → `ath12k_dp_srng_setup()`) erzwingt der Linux-PM-Core `PF_MEMALLOC_NOIO`, wodurch `dma_alloc_coherent(..., GFP_KERNEL)` auf **`GFP_NOIO | GFP_DMA` (`mode: 0xc01`)** eingeschränkt wird.
+  3. Ist die `Zone DMA` (`< 4 GiB`) fragmentiert, scheitert die `order: 9`-Allokation unter `GFP_NOIO` mit `-ENOMEM` (`-12`), worauf `wiphy_resume` mit `-ESHUTDOWN` (`-108`, *„Hardware became unavailable upon resume"*) abbricht.
+- **Zweistufige Lösung im Repository:**
+  1. **Sofort wirksame Userspace-Reserve & Suspend-Guard (auf Hardware im Produktiveinsatz verifiziert):**
+     - `system-configs/etc/sysctl.d/90-ath12k-zone-dma-reserve.conf` (`vm.min_free_kbytes = 131072`, `vm.compaction_proactiveness = 50`) hält zusammenhängende `2 MiB`-/ `4 MiB`-Blöcke in `Zone DMA` dauerhaft frei.
+     - `system-configs/usr/local/libexec/ath12k-dma-resume-guard` + `92-ath12k-dma-resume-guard.conf` prüfen vor jedem `s2idle` `/proc/buddyinfo` (`Node 0, zone DMA`), kompaktieren bei Bedarf vorab den Speicher (solange I/O noch erlaubt ist) und heilen im Fehlerfall nach dem Aufwachen den Treiber automatisch per Modul-Reload bzw. PCI-Rebind.
+  2. **Begleitender Kernel-RFC-Patch (`patches/rfc-ath12k-retain-high-order-srng-dma-across-resume.patch`):**
+     - Behält einmal allozierte kohärente SRNG-DMA-Puffer `>= 512 KiB` über Suspend/Reinit hinweg bei (`memset(..., 0)` statt Neuallokation unter `GFP_NOIO`) und gibt sie erst beim Entladen des Treibers (`ath12k_dp_cmn_hw_group_unassign()`) frei (anwendbar mit `patch -F 0 -p1` auf Linux® 7.4).
+
+---
+
 ## 5. Lizenz, Markenhinweis & Haftungsausschluss
 
 - Kernel-Patches (`patches/`) & `ec-driver/`: **GPL-2.0-only** ([LICENSE](./LICENSE)).

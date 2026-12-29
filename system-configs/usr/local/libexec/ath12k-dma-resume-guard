@@ -1,0 +1,187 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT OR GPL-2.0-or-later
+"""
+Prevent and self-heal Qualcomm(R) WCN7850 (ath12k_wifi7) post-s2idle resume
+failures caused by Zone DMA order-9 (2 MiB, GFP_NOIO | GFP_DMA) exhaustion
+after multi-hour uptime on Snapdragon(R) X Elite laptops.
+
+Modes:
+  status : Report Wi-Fi netdev state and free 1/2/4 MiB blocks in Zone DMA.
+  pre    : Run before s2idle; trigger memory compaction if Zone DMA has fewer
+           than 12 two-MiB-equivalent contiguous blocks free.
+  post   : Run after s2idle; if ath12k_wifi7 failed to resume (-12 / -108) or
+           lost its netdev, compact Zone DMA and reload/rebind the driver.
+  heal   : Force immediate compaction + driver recovery.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PCI_DRV = Path("/sys/bus/pci/drivers/ath12k_wifi7_pci")
+WCN7850_VENDOR_DEVICE = ("0x17cb", "0x1107")
+
+
+def log(msg: str) -> None:
+    print(f"[ath12k-dma-resume-guard] {msg}", flush=True)
+
+
+def find_wcn7850_pci_dev() -> Path | None:
+    """Locate the bound or unbound PCI sysfs node for WCN7850 (17cb:1107)."""
+    if PCI_DRV.is_dir():
+        for entry in sorted(PCI_DRV.iterdir()):
+            if re.match(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$", entry.name):
+                return Path("/sys/bus/pci/devices") / entry.name
+    pci_root = Path("/sys/bus/pci/devices")
+    if pci_root.is_dir():
+        for dev in sorted(pci_root.iterdir()):
+            try:
+                ven = (dev / "vendor").read_text().strip().lower()
+                did = (dev / "device").read_text().strip().lower()
+                if (ven, did) == WCN7850_VENDOR_DEVICE:
+                    return dev
+            except OSError:
+                continue
+    return None
+
+
+def dma_high_order_blocks() -> tuple[int, int, int]:
+    """Return (order8_1MiB, order9_2MiB, order10_4MiB) free blocks in Zone DMA."""
+    try:
+        lines = Path("/proc/buddyinfo").read_text().splitlines()
+    except OSError:
+        return (0, 0, 0)
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 15 and parts[0] == "Node" and parts[3] == "DMA":
+            counts = [int(x) for x in parts[4:15]]
+            return counts[8], counts[9], counts[10]
+    return (0, 0, 0)
+
+
+def compact_dma(min_2mb_equiv: int = 12) -> None:
+    o8, o9, o10 = dma_high_order_blocks()
+    equiv = o9 + 2 * o10
+    if equiv >= min_2mb_equiv:
+        log(f"Zone DMA healthy: 1MiB={o8}, 2MiB={o9}, 4MiB={o10} (2MiB-equiv={equiv} >= {min_2mb_equiv})")
+        return
+
+    log(f"Zone DMA fragmented (1MiB={o8}, 2MiB={o9}, 4MiB={o10}) -> compacting memory...")
+    Path("/proc/sys/vm/compact_memory").write_text("1\n")
+    o8, o9, o10 = dma_high_order_blocks()
+    equiv = o9 + 2 * o10
+
+    if equiv < 6:
+        log(f"Zone DMA still tight (2MiB={o9}, 4MiB={o10}) -> dropping clean pagecache and compacting...")
+        os.sync()
+        Path("/proc/sys/vm/drop_caches").write_text("1\n")
+        Path("/proc/sys/vm/compact_memory").write_text("1\n")
+        o8, o9, o10 = dma_high_order_blocks()
+
+    log(f"Zone DMA ready for s2idle: 1MiB={o8}, 2MiB={o9}, 4MiB={o10}")
+
+
+def wifi_has_netdev(pci_dev: Path | None) -> bool:
+    if pci_dev is None:
+        return False
+    net_dir = pci_dev / "net"
+    return net_dir.is_dir() and any(net_dir.iterdir())
+
+
+def recent_ath12k_resume_error() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/journalctl", "-k", "--since", "-45s", "--no-pager"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return False
+    pat = re.compile(
+        r"ath12k_wifi7_pci.*(failed to set up tcl_comp|failed to init DP|failed to resume|fail to start mac operations)"
+        r"|wiphy_resume.*returns -108"
+        r"|Hardware became unavailable upon resume",
+        re.I,
+    )
+    return bool(pat.search(out))
+
+
+def heal_ath12k(pci_dev: Path | None) -> None:
+    compact_dma(min_2mb_equiv=8)
+    log("Recovering Qualcomm Wi-Fi 7 (ath12k_wifi7)...")
+    reloaded = False
+    for _ in range(3):
+        r = subprocess.run(
+            ["/usr/sbin/modprobe", "-r", "ath12k_wifi7", "ath12k"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if r.returncode == 0:
+            time.sleep(0.3)
+            subprocess.run(["/usr/sbin/modprobe", "ath12k_wifi7"], check=True)
+            reloaded = True
+            break
+        time.sleep(0.5)
+
+    if not reloaded and pci_dev is not None and pci_dev.exists():
+        bdf = pci_dev.name
+        log(f"Module busy -> rebinding PCI device {bdf}...")
+        try:
+            if (PCI_DRV / bdf).exists():
+                (PCI_DRV / "unbind").write_text(f"{bdf}\n")
+                time.sleep(0.4)
+            if (pci_dev / "reset").exists():
+                (pci_dev / "reset").write_text("1\n")
+                time.sleep(0.3)
+            (PCI_DRV / "bind").write_text(f"{bdf}\n")
+        except OSError as exc:
+            log(f"PCI rebind warning: {exc}")
+
+    for _ in range(20):
+        pci_dev = find_wcn7850_pci_dev() or pci_dev
+        if wifi_has_netdev(pci_dev):
+            break
+        time.sleep(0.25)
+
+    if Path("/usr/bin/nmcli").exists():
+        subprocess.run(
+            ["/usr/bin/nmcli", "radio", "wifi", "on"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    log(f"Recovery finished (netdev present: {wifi_has_netdev(pci_dev)}).")
+
+
+def main() -> None:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "status"
+    pci_dev = find_wcn7850_pci_dev()
+    if mode == "status":
+        o8, o9, o10 = dma_high_order_blocks()
+        bdf = pci_dev.name if pci_dev else "not-found"
+        log(f"PCI={bdf} | netdev={wifi_has_netdev(pci_dev)} | Zone DMA free: 1MiB={o8}, 2MiB={o9}, 4MiB={o10}")
+        return
+    if os.geteuid() != 0:
+        sys.exit("Root privileges required.")
+    if mode == "pre":
+        compact_dma(min_2mb_equiv=12)
+    elif mode == "post":
+        if pci_dev is None:
+            return
+        if not wifi_has_netdev(pci_dev) or recent_ath12k_resume_error():
+            log("ath12k post-resume failure detected -> running recovery!")
+            heal_ath12k(pci_dev)
+        else:
+            _, o9, o10 = dma_high_order_blocks()
+            log(f"post: ath12k healthy (Zone DMA free: 2MiB={o9}, 4MiB={o10}).")
+    elif mode == "heal":
+        heal_ath12k(pci_dev)
+    else:
+        sys.exit(f"Unknown mode: {mode} (expected: pre | post | heal | status)")
+
+
+if __name__ == "__main__":
+    main()

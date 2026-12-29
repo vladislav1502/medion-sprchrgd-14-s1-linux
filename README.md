@@ -27,6 +27,10 @@ Reaching `~0.44 W` (`~0.75% battery/h`) lid-closed `s2idle` on an EL1 Snapdragon
 5. **Hexagon™ HTP NPU bring-up & `s2idle` power drain (`~1.27 W` vs `~0.44 W` – `npu-zero-watt-standby/`):**
    - Out of the box on Vanilla Fedora®, the NPU is inactive (`linux-firmware` lacks the board-signed `qccdsp8380.mbn` / `cdsp_dtbs.elf` / `cdspr.jsn` files, `/usr/lib/dsp/cdsp/fastrpc_shell_unsigned_3` is absent, and `rpmhpd.c` clamps `&nsp` without Shawn Guo's NSP patch + `CONFIG_SM_VIDEOCC_8550=y`).
    - Once operational, mainline `drivers/misc/fastrpc.c` lacks `.suspend`, so any open QNN / FastRPC session freezes across `s2idle` at `0.0%` CDSP sleep (`~1.27 W`). Empirically measured on `/sys/kernel/debug/qcom_stats/cdsp`, CDSP also requires **`~0.85 s`** after `/dev/fastrpc-cdsp` closes to drop its DCVS vote before userspace freezes, and `libcdsprpc.so` / `libQnnHtp.so` omit `O_CLOEXEC`. Our Python & Rust `systemd-logind` hooks achieve **`100.0%` CDSP deep sleep (`0 mWh` overhead)**.
+6. **Qualcomm® FastConnect™ 7800 (`WCN7850` / `ath12k_wifi7`) post-standby `Zone DMA` (`order: 9` / `2 MiB`) exhaustion after long uptime:**
+   - After multi-hour desktop/browser uptime, waking from `s2idle` can leave Wi-Fi® completely unable to scan SSIDs (`wiphy_resume returns -108`, `failed to set up tcl_comp ring (0) :-12`).
+   - **Root cause:** On `suspend` / reconfig, mainline `ath12k` frees its four `2 MiB` (`order: 9`) physically contiguous `tcl_comp_ring` DMA buffers and re-allocates them during `dpm_resume()` (`ath12k_dp_srng_setup()`). Because the PM core sets `PF_MEMALLOC_NOIO` during resume, `GFP_KERNEL` is downgraded to `GFP_NOIO | GFP_DMA` (`0xc01`), preventing synchronous filesystem pagecache reclaim/compaction when `Zone DMA` (`< 4 GiB`) is fragmented.
+   - **Solution included:** Hardware-deployed `Zone DMA` free-page reserve & proactive compaction (`system-configs/etc/sysctl.d/90-ath12k-zone-dma-reserve.conf`: `vm.min_free_kbytes = 131072`, `vm.compaction_proactiveness = 50`), non-blocking `systemd-suspend` pre-compaction & post-resume self-healing hook (`ath12k-dma-resume-guard` + `92-ath12k-dma-resume-guard.conf`), plus an upstream-oriented kernel RFC patch (`patches/rfc-ath12k-retain-high-order-srng-dma-across-resume.patch`) that retains `>= 512 KiB` SRNG DMA rings across suspend/resume.
 
 ---
 
@@ -40,7 +44,7 @@ Reaching `~0.44 W` (`~0.75% battery/h`) lid-closed `s2idle` on an EL1 Snapdragon
 | **Hexagon™ V73 NPU (45 TOPS)** | **Inactive** (missing board firmware, `/usr/lib/dsp/cdsp` runtime, `&nsp` `rpmhpd` fix & `uaccess` rule) | Once brought up: open NPU session holds CDSP at **`0.0%` sleep (`~1.27 W` drain)** across `s2idle` | **Full NPU acceleration awake + `100.0%` CDSP deep sleep (`0 mWh` overhead)** via `systemd-logind` delay hook |
 | **Firmware TPM2 (`/dev/tpmrm0`)** | Not present in mainline 7.4 (manual LUKS2 passphrase on every boot) | Provided by `tpm_qcom_spss` series (Antheas Kapenekakis) | **`~40 s` total boot** with automatic **LUKS2 TPM2 measured-boot unlock** |
 | **Browser Fonts & Video Decode** | Font-edge corruption in Google Chrome™ on cursor hover (`freedreno`) | Same without Chrome flag | Crisp fonts (`--disable-gpu-rasterization`) + **Iris V4L2 hardware video decode** |
-| **Audio & Wi-Fi® 7** | Missing early `reset_gpio` ordering; `alsactl` errors on RO `wcd938x` controls | `alsactl` errors without `upstream-07` | **4× WSA884x speakers + headset jack + 4-ch DMIC (`0` ALSA errors)** + stable **Wi-Fi® 7** |
+| **Audio & Wi-Fi® 7** | Missing early `reset_gpio` ordering; `alsactl` errors on RO `wcd938x` controls; post-`s2idle` `ath12k` `order:9 GFP_NOIO\|GFP_DMA` `-12`/`-108` Wi-Fi loss after long uptime | `alsactl` errors without `upstream-07`; `Zone DMA` fragmentation still drops Wi-Fi® on resume without DMA reserve | **4× WSA884x speakers + headset jack + 4-ch DMIC (`0` ALSA errors)** + **reliable post-standby Wi-Fi® 7** (`Zone DMA` reserve + `ath12k-dma-resume-guard`) |
 
 ---
 
@@ -114,6 +118,13 @@ sudo install -Dm644 system-configs/etc/systemd/system/nm14qx4-lid-guard.service 
 sudo install -Dm644 system-configs/etc/systemd/sleep.conf.d/91-s2idle.conf /etc/systemd/sleep.conf.d/91-s2idle.conf
 sudo install -Dm644 system-configs/etc/systemd/system/systemd-suspend.service.d/90-nm14qx4-suspend.conf \
     /etc/systemd/system/systemd-suspend.service.d/90-nm14qx4-suspend.conf
+sudo install -Dm644 system-configs/etc/sysctl.d/90-ath12k-zone-dma-reserve.conf \
+    /etc/sysctl.d/90-ath12k-zone-dma-reserve.conf
+sudo install -Dm755 system-configs/usr/local/libexec/ath12k-dma-resume-guard \
+    /usr/local/libexec/ath12k-dma-resume-guard
+sudo install -Dm644 system-configs/etc/systemd/system/systemd-suspend.service.d/92-ath12k-dma-resume-guard.conf \
+    /etc/systemd/system/systemd-suspend.service.d/92-ath12k-dma-resume-guard.conf
+sudo sysctl --system
 sudo systemctl daemon-reload
 sudo systemctl enable --now nm14qx4-lid-guard.service
 

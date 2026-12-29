@@ -1,0 +1,95 @@
+From: Open-Source Community Contributors <vladislav1502@users.noreply.github.com>
+Subject: [RFC PATCH] wifi: ath12k: retain >=512 KiB SRNG coherent DMA buffers across suspend/reinit
+
+On Qualcomm Snapdragon X Elite (X1E80100) laptops with WCN7850 (ath12k_wifi7),
+multi-hour desktop uptime fragments physical memory below 4 GiB (Zone DMA).
+
+During s2idle / firmware-restart resume (dpm_resume -> wiphy_resume ->
+ieee80211_reconfig -> ath12k_dp_cmn_device_init -> ath12k_dp_srng_common_setup ->
+ath12k_dp_srng_setup), the PM core executes with PF_MEMALLOC_NOIO active. This
+downgrades dma_alloc_coherent(..., GFP_KERNEL) to GFP_NOIO | GFP_DMA (0xc01)
+while allocating four 2 MiB (order-9) contiguous DMA rings (tcl_comp_ring).
+
+Under GFP_NOIO the page allocator cannot perform filesystem reclaim or full
+synchronous compaction; when Zone DMA lacks four free order-9 blocks,
+dma_alloc_coherent() fails with -ENOMEM (-12), causing wiphy_resume to fail
+with -ESHUTDOWN (-108).
+
+Retain coherent SRNG ring allocations >= 512 KiB across device stop/reinit while
+the hardware group (dp->ag) remains assigned, zeroing and reusing them in
+ath12k_dp_srng_setup(), and release them cleanly in
+ath12k_dp_cmn_hw_group_unassign() on driver teardown / module unload.
+
+Status note: Companion kernel RFC patch verified against mainline Linux 7.4
+(applies with `patch -F 0 -p1`); paired in this repository with the
+hardware-deployed userspace Zone DMA reserve (`90-ath12k-zone-dma-reserve.conf`)
+and `systemd-suspend` compaction/recovery hook (`ath12k-dma-resume-guard`).
+
+Signed-off-by: Open-Source Community Contributors <vladislav1502@users.noreply.github.com>
+---
+diff --git a/drivers/net/wireless/ath/ath12k/dp.c b/drivers/net/wireless/ath/ath12k/dp.c
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -104,9 +104,14 @@
+ 
+ void ath12k_dp_srng_cleanup(struct ath12k_base *ab, struct dp_srng *ring)
+ {
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++
+ 	if (!ring->vaddr_unaligned)
+ 		return;
+ 
++	if (dp && dp->ag && ring->size >= SZ_512K)
++		return;
++
+ 	dma_free_coherent(ab->dev, ring->size, ring->vaddr_unaligned,
+ 			  ring->paddr_unaligned);
+ 
+@@ -237,6 +242,7 @@
+ 	struct hal_srng_params params = {};
+ 	int entry_sz = ath12k_hal_srng_get_entrysize(ab, type);
+ 	int max_entries = ath12k_hal_srng_get_max_entries(ab, type);
++	size_t ring_size;
+ 	int ret;
+ 
+ 	if (max_entries < 0 || entry_sz < 0)
+@@ -245,12 +251,23 @@
+ 	if (num_entries > max_entries)
+ 		num_entries = max_entries;
+ 
+-	ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
+-	ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
+-						   &ring->paddr_unaligned,
+-						   GFP_KERNEL);
+-	if (!ring->vaddr_unaligned)
+-		return -ENOMEM;
++	ring_size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
++	if (ring->vaddr_unaligned && ring->size != ring_size) {
++		dma_free_coherent(ab->dev, ring->size, ring->vaddr_unaligned,
++				  ring->paddr_unaligned);
++		ring->vaddr_unaligned = NULL;
++	}
++
++	ring->size = ring_size;
++	if (!ring->vaddr_unaligned) {
++		ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
++							   &ring->paddr_unaligned,
++							   GFP_KERNEL);
++		if (!ring->vaddr_unaligned)
++			return -ENOMEM;
++	} else {
++		memset(ring->vaddr_unaligned, 0, ring->size);
++	}
+ 
+ 	ring->vaddr = PTR_ALIGN(ring->vaddr_unaligned, HAL_RING_BASE_ALIGN);
+ 	ring->paddr = ring->paddr_unaligned + ((unsigned long)ring->vaddr -
+@@ -1634,6 +1651,9 @@
+ 
+ 	dp->ag = NULL;
+ 	dp->device_id = ATH12K_INVALID_DEVICE_ID;
++
++	if (dp->ab)
++		ath12k_dp_srng_common_cleanup(dp->ab);
+ }
+ 
+ void ath12k_dp_cmn_hw_group_assign(struct ath12k_dp *dp,

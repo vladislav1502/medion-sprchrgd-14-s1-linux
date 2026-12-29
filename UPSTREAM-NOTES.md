@@ -49,3 +49,21 @@ This document summarizes the **7 standalone bugfix patches** and NPU power-manag
 Once CDSP firmware and unsigned-PD runtime files (`/usr/lib/dsp/cdsp/fastrpc_shell_unsigned_3`, Hexagon™ `libc++.so.1`/`libc++abi.so.1`, extracted locally via `scripts/extract-firmware-from-windows.sh`) plus `CONFIG_SM_VIDEOCC_8550=y` and Shawn Guo's `rpmhpd.c` `&nsp` patch are in place:
 - Mainline `drivers/misc/fastrpc.c` lacks a `.suspend` PM callback, so any open `/dev/fastrpc-cdsp` session freezes across `s2idle` with its Hexagon™ CDSP DCVS vote held high (`0.0%` CDSP sleep, `~1.27 W` vs `~0.44 W`).
 - Empirical `/sys/kernel/debug/qcom_stats/cdsp` measurement shows CDSP requires **`~0.85 s`** after `/dev/fastrpc-cdsp` closes to drop its QNN DCVS vote before userspace freeze, and `libcdsprpc.so` / `libQnnHtp.so` omit `O_CLOEXEC` (requiring `os.closerange(3, 4096)` in child processes).
+
+---
+
+## 4. Qualcomm® WCN7850 (`ath12k_wifi7`) Post-`s2idle` `order: 9` (`2 MiB`) `Zone DMA` Failure
+
+After multi-hour uptime with heavy file pagecache activity, `ath12k_wifi7` can fail on `s2idle` resume with:
+
+```text
+page allocation failure: order:9, mode:0xc01(GFP_NOIO|GFP_DMA)
+ath12k_wifi7_pci: failed to set up tcl_comp ring (0) :-12
+ath12k_wifi7_pci: failed to init DP: -12
+wiphy_resume [cfg80211] returns -108
+```
+
+- **Cause:** `ath12k_dp_srng_common_cleanup()` frees all four `2 MiB` (`order: 9`) physically contiguous `tcl_comp_ring` buffers on stop/suspend, and `ath12k_dp_srng_setup()` (`drivers/net/wireless/ath/ath12k/dp.c`) re-allocates them via `dma_alloc_coherent(..., GFP_KERNEL)` inside `dpm_resume()` where `PF_MEMALLOC_NOIO` is set — forcing `GFP_NOIO | GFP_DMA` (`0xc01`) in `Zone DMA` (`< 4 GiB`), where synchronous pagecache reclaim/compaction cannot run.
+- **Mitigation & Upstream RFC:**
+  1. **Hardware-verified userspace mitigation (`system-configs/`):** `90-ath12k-zone-dma-reserve.conf` (`vm.min_free_kbytes = 131072`, `vm.compaction_proactiveness = 50`) + `ath12k-dma-resume-guard` (`92-ath12k-dma-resume-guard.conf`, non-blocking `-` prefix) compacts `Zone DMA` *before* `PF_MEMALLOC_NOIO` enters `s2idle` and self-heals via module reload / PCI rebind if `-12`/`-108` ever occurs.
+  2. **Companion Kernel RFC (`patches/rfc-ath12k-retain-high-order-srng-dma-across-resume.patch`):** Retains `>= 512 KiB` coherent SRNG DMA allocations across device stop/reinit while `dp->ag` remains assigned (`memset(..., 0)` on reuse, freed in `ath12k_dp_cmn_hw_group_unassign()` on driver unload); verified with `patch -F 0 -p1` against mainline Linux® `7.4`.
