@@ -13,13 +13,13 @@ Auf einem EL1-System unter Qualcomms Hypervisor **Gunyah** erreicht Vanilla Linu
 
 | Bereich | Stufe 1: Unverändertes Vanilla Fedora® (`kernel-7.4.0-59`, EL1) | Stufe 2: Basis-Timer/EC aktiv + unmodifizierter USB4®-RFC (ohne `upstream-01..07`) | Stufe 3: Vollständiges Repository (`Linux 7.4` + `upstream-01..07` + EC + Hooks) |
 |---|---|---|---|
-| **Zugeklappter Standby (`s2idle`, ohne Monitor-Historie)** | **`0 %` SoC-Tiefschlaf (`~1,26 W` bei `0 %` Collapse)** (keine EL1-Timer-Deadline; kein EC-Handshake) | Mit Timer+EC im `3 h 13 min`-Lauf **`440,8 mW` (`~0,44 W`)**, **aber unmodifizierter USB4®-RFC drückt `AOSD/CXSD/DDR` auf `0 %` oder hängt `39 s` in `noirq`** | **`0,13 s` Einschlafen · `~0,44 W` (`~0,75 % Akku/h`)** (`99,9 % APSS`, `95,4 % DDR` über `3 h 13 min`; `93,4 % CXSD`, `91,9 % AOSD`) |
+| **Zugeklappter Standby (`s2idle`, ohne Monitor-Historie)** | **`0 %` SoC-Tiefschlaf (`~1,26 W` bei `0 %` Collapse)** (keine EL1-Timer-Deadline; kein EC-Handshake) | Mit Timer+EC im `3 h 13 min`-Lauf **`440,8 mW` (`~0,44 W`)**, **aber unmodifizierter USB4®-RFC drückt `AOSD/CXSD/DDR` auf `0 %` oder hängt `39 s` in `noirq`** | **`0,13 s` Einschlafen · `~0,44 W` (`~0,75 %/h`)** (`99,9 % APSS`, `95,4 % DDR` über `3 h 13 min`; **`~0,82 W`** über `5 h 49 min` mit aktivem USB4®) |
 | **USB-C® DisplayPort™ Alt-Mode & Abziehen (`msm/dp` + `qmp-combo`)** | Schlafende Hubs bleiben dunkel; USB 3.0 fällt auf USB 2.0 (`480 Mbit/s`); DP-PHY- & `pm_runtime`-Leck im Mainline-Code | **Per A/B-Hardwaretest belegt:** Nach einmaligem Abziehen eines USB-C®-Monitors fielen `APSS` & `DDR` auf **`0,0 %` (`0 s / 45 s`)** bis zum Reboot | Sofortiges Monitor-Aufwachen, **`5000 Mbit/s` USB 3.0 SuperSpeed**, direkt nach Abziehen wieder **`100,0 % APSS` (`27,57 s / 27,58 s`) & `95,4 % DDR`** |
 | **USB4®-Host-Router (`drivers/thunderbolt/qcom.c`)** | In Mainline Linux® 7.4 noch **nicht enthalten** (USB4® inaktiv) | USB4® aktiv, aber Boot-Fehler `ring 0 rx overflow` und Standby-Blockade | **USB4® aktiv, `0` Ring-0-Overflows, `AOSD/CXSD/DDR/APSS`-Collapse aktiv** |
 | **Qualcomm® Hexagon™ V73 NPU (45 TOPS)** | **Komplett inaktiv** (Board-Firmware, `/usr/lib/dsp/cdsp`-Shell, Shawn Guos `&nsp`-Fix & `uaccess`-Regel fehlen) | Nach Inbetriebnahme: offene KI-Sitzung hält `CDSP` über `s2idle` bei **`0,0 %` Schlaf (`~1,27 W`)** | **Volle 45-TOPS-NPU im Betrieb + `100,0 %` CDSP-Tiefschlaf (`0 mWh` Mehrverbrauch)** über `systemd-logind`-Delay-Hook |
 | **Firmware-TPM2 (`/dev/tpmrm0`)** | In Mainline Linux® 7.4 noch **nicht enthalten** (manuelle LUKS2-Passworteingabe) | Durch `tpm_qcom_spss` (Antheas Kapenekakis) bereitgestellt | **`~40 s` Gesamtstart** mit automatischer **TPM2-Measured-Boot-Entsperrung** |
 | **Browser & Video** | Schriftartefakte in Google Chrome™ bei Mausbewegung (`freedreno`) | Gleich ohne Chrome-Flag | **Artefaktfreie Schrift** (`--disable-gpu-rasterization`) + **Iris V4L2-Hardware-Videodekoder** |
-| **Audio & Wi-Fi® 7** | Fehlende frühe `reset_gpio`-Ladereihenfolge, `alsactl`-Fehler bei `wcd938x` | `alsactl`-Fehler ohne `upstream-07` | **4× WSA884x-Lautsprecher + Klinke + 4-Kanal-DMIC (`0` ALSA-Fehler)** + stabiles **Wi-Fi® 7** |
+| **Audio & Wi-Fi® 7** | Fehlende frühe `reset_gpio`-Ladereihenfolge; `alsactl`-Fehler bei `wcd938x`; **`5,26 W` `s2idle`-Verbrauch** bei Einschlafen `< 8 s` nach Audio-/HDMI®-Wechsel (`ADSP = 0 %`); `ath12k` `Zone DMA` `-12`/`-108` nach Langzeitbetrieb | `alsactl`-Fehler ohne `upstream-07`; AudioReach™/SoundWire®-`5,26 W`-Blockade & `Zone DMA`-WLAN-Ausfall bestehen ohne Guards/RFC-Patches fort | **4× WSA884x-Lautsprecher + Klinke + 4-Kanal-DMIC (`0` ALSA-Fehler, `ADSP` vor `s2idle` geparkt)** + stabiles **Wi-Fi® 7** |
 
 ---
 
@@ -97,7 +97,23 @@ Jeder der 9 Themen-Patches weist seine Upstream-Quellen auch direkt im Datei-Hea
 
 ---
 
-## 5. Lizenz, Markenhinweis & Haftungsausschluss
+## 6. Qualcomm® AudioReach™ & MIPI® SoundWire® (`snd-x1e80100` / `q6apm-dai` / `WSA884x`): `5,26 W`-Standby-Blockade nach Audio- oder HDMI®-/Monitor-Wechsel verhindern
+
+- **Fehlerbild im Alltag (Rucksack-Heizfalle):** Wird das Notebook zugeklappt und unmittelbar danach (oder innerhalb von ~8 Sekunden nach einer Audioausgabe) ein externer HDMI®-/DisplayPort™-Monitor abgezogen, schaltet WirePlumber die Standard-Tonausgabe automatisch auf die vier internen `WSA884x`-Lautsprecher um, öffnet den ALSA-AudioReach™-Stream (`RUNNING`) für `5,0 s` (`session.suspend-timeout-seconds`) und hält danach den `qcom-soundwire`-Bus weitere `3,0 s` (`autosuspend_delay_ms = 3000`) wach. Tritt innerhalb dieses 8-Sekunden-Fensters `s2idle` ein, friert `systemd-sleep` den Userspace (`pipewire`/`wireplumber`) vor dem Schließen des PCM-Streams ein: Über einen gemessenen `5 h 35 min`-Lauf (`20.089,6 s`) im geschlossenen Rucksack blieb `ADSP` bei **`0,0 s` (`0,0 %` Schlaf)**, blockierte den gesamten SoC-Tiefschlaf (`APSS`, `DDR`, `CXSD`, `AOSD` jeweils **`0,0 s`**) und entlud den Akku mit **`5.257 mW` (`5,26 W`, `-29,34 Wh`)** unter spürbarer Erwärmung.
+- **Vier Lücken in Mainline Linux® 7.4:**
+  1. `sound/soc/qcom/x1e80100.c`: `snd_x1e80100_driver` registriert kein `.pm = &snd_soc_pm_ops` (anders als `sc7180.c` / `sc7280.c`) und übernimmt aus `qcom_snd_parse_of()` auf allen DPCM-Links `link->ignore_suspend = 1` (ursprünglich für Smartphone-Mobilfunktelefonate gedacht), sodass `snd_soc_suspend()` alle Streams überspringt.
+  2. `sound/soc/qcom/qdsp6/q6apm-dai.c`: `q6apm_dai_trigger()` behandelt `SNDRV_PCM_TRIGGER_SUSPEND` als `break;`-No-Op, wodurch der AudioReach™-Graph auf dem ADSP im Zustand `Q6APM_STREAM_RUNNING` weiterläuft.
+  3. `sound/soc/qcom/x1e80100.c`: `x1e80100_be_ops` implementiert keinen `.trigger`-Handler für `SNDRV_PCM_TRIGGER_SUSPEND`, um aktive SoundWire®-Streams per `hw_free` abzubauen.
+  4. `drivers/soundwire/qcom.c`, `wsa884x.c`, `wcd938x-sdw.c` sowie `lpass-{wsa,rx,tx,va}-macro.c` definieren ausschließlich `RUNTIME_PM_OPS` ohne `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`, sodass `dpm_prepare()` laufende Autosuspend-Timer abbricht und die Bus-Takte aktiv lässt.
+- **Zweistufige Lösung im Repository:**
+  1. **Sofort wirksamer Userspace-Pre-Suspend-Guard (auf Hardware live verifiziert):**
+     - `system-configs/usr/local/libexec/x1e80100-audioreach-standby-guard` + `88-x1e80100-audioreach-standby-guard.conf` (nicht-blockierend mit `-`-Präfix) laufen *vor* dem Einfrieren von `user.slice`, warten bei geschlossenem Deckel bis zu `3 s` auf das saubere DRM-Abschalten frisch abgezogener externer Monitore, senken `autosuspend_delay_ms` auf `50 ms`, schalten aktive `alsa_card.*`-Profile kurzzeitig auf `off` (bis `open_pcms == 0`, SoundWire® `suspended` und `qcom_stats/adsp` im Schlaf ist — gemessen `~92 ms` im Leerlauf bzw. `~649 ms` aus laufender Wiedergabe) und stellen beim Aufwachen `HiFi` sowie `3000 ms` wieder her.
+  2. **Begleitender Kernel-RFC-Patch (`patches/rfc-asoc-qcom-x1e80100-audioreach-soundwire-s2idle-suspend.patch`):**
+     - Behebt alle vier Kernel-Lücken in den 9 genannten Treiberdateien; mit `patch -F 0 -p1` und `make ARCH=arm64` (`0` Warnungen) gegen Mainline Linux® `7.4` verifiziert.
+
+---
+
+## 7. Lizenz, Markenhinweis & Haftungsausschluss
 
 - Kernel-Patches (`patches/`) & `ec-driver/`: **GPL-2.0-only** ([LICENSE](./LICENSE)).
 - Userspace-Skripte, NPU-Standby-Hooks & Dokumentation: **MIT** ([LICENSE-MIT](./LICENSE-MIT)) oder **GPL-2.0-or-later**.

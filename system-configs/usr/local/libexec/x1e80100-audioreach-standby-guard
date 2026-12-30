@@ -1,0 +1,368 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT OR GPL-2.0-or-later
+"""
+Quiesce Qualcomm(R) AudioReach(TM) (q6apm-dai / snd-x1e80100), SoundWire(R)
+(qcom-soundwire / 4x WSA884x / WCD938x), and in-flight external DRM connector
+teardown before s2idle on Snapdragon(R) X Elite (X1E80100) laptops, then
+restore the active PipeWire / PulseAudio card profiles on resume.
+
+Why this is needed on mainline Linux 7.4:
+  - Unplugging an external HDMI/DisplayPort monitor while closing the lid (or
+    suspending within ~5 s of media playback / system audio) leaves WirePlumber
+    holding the internal AudioReach ALSA PCM in RUNNING state (5 s hold) plus a
+    3 s qcom-soundwire pm_runtime autosuspend tail.
+  - Because systemd-sleep freezes user.slice before WirePlumber's 5 s timer can
+    close the PCM — and mainline 7.4 snd-x1e80100 / q6apm-dai / qcom-soundwire
+    lack s2idle suspend callbacks — ADSP stays at 0.0% sleep and blocks SoC
+    deep sleep (APSS/DDR/CXSD/AOSD = 0%), drawing ~5.26 W instead of ~0.44 W.
+
+Modes:
+  status : Report open ALSA PCMs, active SoundWire devices, and lid/ADSP state.
+  pre    : Run before s2idle (while user.slice is still thawed); wait for any
+           unplugged external DRM output to disable, lower SoundWire
+           autosuspend to 50 ms, switch active alsa_card.* profiles to 'off',
+           and wait until open PCMs == 0 and SoundWire devices are suspended.
+  post   : Run after s2idle; restore SoundWire autosuspend_delay_ms and
+           re-activate the previous PipeWire / PulseAudio card profiles.
+  --test : Execute a live pre -> verify quiesced -> post self-test cycle.
+"""
+import fcntl
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.umask(0o077)
+STATE_FILE = Path("/run/x1e80100-audioreach-standby-guard.json")
+QCOM_ADSP = Path("/sys/kernel/debug/qcom_stats/adsp")
+PACTL_BIN = Path("/usr/bin/pactl")
+
+
+def log(msg: str) -> None:
+    print(f"[x1e80100-audioreach-standby-guard] {msg}", flush=True)
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def soundwire_delay_paths() -> list[Path]:
+    paths: list[Path] = []
+    for pat in (
+        Path("/sys/bus/soundwire/devices").glob("*/power/autosuspend_delay_ms"),
+        Path("/sys/devices/platform/soc@0").glob("*.soundwire/power/autosuspend_delay_ms"),
+    ):
+        for p in pat:
+            if p.exists():
+                paths.append(p)
+    return paths
+
+
+def soundwire_status_paths() -> list[Path]:
+    paths: list[Path] = []
+    for pat in (
+        Path("/sys/bus/soundwire/devices").glob("*/power/runtime_status"),
+        Path("/sys/devices/platform/soc@0").glob("*.soundwire/power/runtime_status"),
+    ):
+        for p in pat:
+            if p.exists():
+                paths.append(p)
+    return paths
+
+
+def has_qualcomm_audioreach_soundwire() -> bool:
+    return (
+        Path("/sys/bus/platform/drivers/snd-x1e80100").exists()
+        or bool(soundwire_status_paths())
+        or QCOM_ADSP.exists()
+    )
+
+
+def lid_closed() -> bool | None:
+    for ev_path in Path("/sys/devices/platform/gpio-keys/input").glob("input*/event*"):
+        try:
+            sw_cap = read_text(ev_path.parent / "capabilities/sw").split()
+            if not sw_cap or not (int(sw_cap[-1], 16) & 1):
+                continue
+            with open("/dev/input/" + ev_path.name, "rb", buffering=0) as ev:
+                # EVIOCGSW(1) = 0x8001451b, SW_LID = bit 0
+                return bool(fcntl.ioctl(ev, 0x8001451B, b"\x00")[0] & 1)
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
+
+
+def wait_drm_teardown_if_lid_closed(timeout_s: float = 3.0) -> None:
+    if lid_closed() is not True:
+        return
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return
+    deadline = time.monotonic() + timeout_s
+    waited = False
+    while time.monotonic() < deadline:
+        ext_connected = False
+        stale_enabled: list[str] = []
+        for conn in drm.glob("card*-*"):
+            name_parts = conn.name.split("-", 1)
+            if len(name_parts) != 2:
+                continue
+            cname = name_parts[1]
+            if cname.startswith("Writeback"):
+                continue
+            status = read_text(conn / "status")
+            enabled = read_text(conn / "enabled")
+            if not cname.startswith("eDP-") and status == "connected":
+                ext_connected = True
+            elif enabled == "enabled":
+                stale_enabled.append(cname)
+        if ext_connected or not stale_enabled:
+            if waited:
+                log("External DRM outputs cleanly disabled after cable unplug.")
+            return
+        waited = True
+        time.sleep(0.05)
+    log("Warning: DRM connector remained enabled after teardown timeout.")
+
+
+def set_soundwire_autosuspend_ms(delay_ms: int) -> dict[str, int]:
+    prev: dict[str, int] = {}
+    for p in soundwire_delay_paths():
+        cur = read_text(p)
+        if cur.lstrip("-").isdigit():
+            prev[str(p)] = int(cur)
+        try:
+            p.write_text(f"{delay_ms}\n")
+        except OSError:
+            pass
+    return prev
+
+
+def restore_soundwire_autosuspend_ms(saved: dict[str, int], default_ms: int = 3000) -> None:
+    if saved:
+        for path_str, val in saved.items():
+            try:
+                Path(path_str).write_text(f"{val}\n")
+            except OSError:
+                pass
+    else:
+        set_soundwire_autosuspend_ms(default_ms)
+
+
+def open_alsa_pcm_count() -> int:
+    count = 0
+    for st in Path("/proc/asound").glob("card*/pcm*/sub*/status"):
+        val = read_text(st)
+        if val and val != "closed":
+            count += 1
+    return count
+
+
+def active_soundwire_count() -> int:
+    count = 0
+    for st in soundwire_status_paths():
+        val = read_text(st)
+        if val and val != "suspended":
+            count += 1
+    return count
+
+
+def adsp_accumulated_ticks() -> int | None:
+    txt = read_text(QCOM_ADSP)
+    m = re.search(r"Accumulated Duration:\s*(\d+)", txt)
+    return int(m.group(1)) if m else None
+
+
+def run_pactl(
+    uid: int,
+    gid: int,
+    runtime_dir: Path,
+    args: list[str],
+    timeout_s: float = 2.0,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "XDG_RUNTIME_DIR": str(runtime_dir),
+        "LC_ALL": "C",
+        "PATH": "/usr/bin:/bin",
+    }
+    try:
+        pw = pwd.getpwuid(uid)
+        env["HOME"] = pw.pw_dir
+        env["USER"] = pw.pw_name
+        env["LOGNAME"] = pw.pw_name
+    except KeyError:
+        pass
+    return subprocess.run(
+        [str(PACTL_BIN), *args],
+        user=uid,
+        group=gid,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def park_pipewire_alsa_cards() -> list[dict]:
+    parked: list[dict] = []
+    run_user = Path("/run/user")
+    if not PACTL_BIN.exists() or not run_user.is_dir():
+        return parked
+    for rdir in sorted(run_user.iterdir()):
+        if not rdir.name.isdigit():
+            continue
+        uid = int(rdir.name)
+        if uid == 0 or not ((rdir / "pulse/native").exists() or (rdir / "pipewire-0").exists()):
+            continue
+        try:
+            gid = rdir.stat().st_gid
+            res = run_pactl(uid, gid, rdir, ["--format=json", "list", "cards"])
+            if res.returncode != 0 or not res.stdout.strip():
+                continue
+            cards = json.loads(res.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        for card in cards:
+            name = card.get("name", "")
+            prof = card.get("active_profile", "")
+            if not name.startswith("alsa_card.") or not prof or prof == "off":
+                continue
+            sw = run_pactl(uid, gid, rdir, ["set-card-profile", name, "off"])
+            if sw.returncode == 0:
+                parked.append(
+                    {
+                        "uid": uid,
+                        "gid": gid,
+                        "runtime_dir": str(rdir),
+                        "card": name,
+                        "profile": prof,
+                    }
+                )
+    return parked
+
+
+def restore_pipewire_alsa_cards(parked: list[dict]) -> list[str]:
+    restored: list[str] = []
+    if not PACTL_BIN.exists():
+        return restored
+    for item in parked:
+        uid = int(item["uid"])
+        gid = int(item["gid"])
+        rdir = Path(item["runtime_dir"])
+        card = str(item["card"])
+        prof = str(item["profile"])
+        if not rdir.exists():
+            continue
+        for _ in range(4):
+            try:
+                sw = run_pactl(uid, gid, rdir, ["set-card-profile", card, prof])
+                if sw.returncode == 0:
+                    restored.append(f"{card}->{prof}")
+                    break
+            except subprocess.SubprocessError:
+                pass
+            time.sleep(0.15)
+    return restored
+
+
+def do_pre() -> None:
+    if not has_qualcomm_audioreach_soundwire():
+        return
+    t0 = time.monotonic()
+    wait_drm_teardown_if_lid_closed(timeout_s=3.0)
+
+    if STATE_FILE.exists():
+        do_post()
+
+    prev_delays = set_soundwire_autosuspend_ms(50)
+    parked = park_pipewire_alsa_cards()
+
+    state = {
+        "time": time.time(),
+        "token": os.getenv("INVOCATION_ID", ""),
+        "delays": prev_delays,
+        "parked": parked,
+    }
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, STATE_FILE)
+
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if open_alsa_pcm_count() == 0 and active_soundwire_count() == 0:
+            break
+        time.sleep(0.05)
+
+    a0 = adsp_accumulated_ticks()
+    adsp_sleeping = False
+    if a0 is not None:
+        for _ in range(6):
+            time.sleep(0.05)
+            a1 = adsp_accumulated_ticks()
+            if a1 is not None and a1 > a0:
+                adsp_sleeping = True
+                break
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    profs = ", ".join(f"{p['card']}:{p['profile']}->off" for p in parked) or "already-off"
+    log(
+        f"Quiesced before s2idle in {elapsed_ms} ms "
+        f"({profs}; open_pcms={open_alsa_pcm_count()}, "
+        f"active_soundwire={active_soundwire_count()}, "
+        f"adsp_sleeping={'yes' if adsp_sleeping else 'unknown'})"
+    )
+
+
+def do_post() -> None:
+    if not has_qualcomm_audioreach_soundwire():
+        return
+    if not STATE_FILE.exists():
+        restore_soundwire_autosuspend_ms({}, default_ms=3000)
+        return
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    restore_soundwire_autosuspend_ms(state.get("delays") or {}, default_ms=3000)
+    restored = restore_pipewire_alsa_cards(state.get("parked") or [])
+    STATE_FILE.unlink(missing_ok=True)
+    log(f"Restored audio after s2idle ({', '.join(restored) or 'no-profile-change'})")
+
+
+def main() -> None:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if mode == "status":
+        ticks = adsp_accumulated_ticks()
+        adsp_s = f"{ticks / 19_200_000:.2f}s" if ticks is not None else "n/a"
+        log(
+            f"open_pcms={open_alsa_pcm_count()} | "
+            f"active_soundwire={active_soundwire_count()} | "
+            f"lid_closed={lid_closed()} | adsp_sleep_total={adsp_s}"
+        )
+        return
+    if os.geteuid() != 0:
+        sys.exit("Root privileges required.")
+    if mode == "pre":
+        do_pre()
+    elif mode == "post":
+        do_post()
+    elif mode in ("--test", "test"):
+        do_pre()
+        assert open_alsa_pcm_count() == 0, "ALSA PCM still open after pre-suspend quiesce"
+        assert active_soundwire_count() == 0, "SoundWire still active after pre-suspend quiesce"
+        do_post()
+        log("Self-test passed.")
+    else:
+        sys.exit(f"Unknown mode: {mode} (expected: pre | post | status | --test)")
+
+
+if __name__ == "__main__":
+    main()

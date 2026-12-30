@@ -9,7 +9,8 @@ Sämtliche genannten Marken, Dienstleistungsmarken, Handelsnamen und Produktname
 
 - **MEDION®** ist eine eingetragene Marke der MEDION AG (ein Unternehmen der Lenovo®-Gruppe).
 - **Lenovo®** ist eine eingetragene Marke von Lenovo.
-- **Qualcomm®**, **Snapdragon®**, **Oryon™**, **Adreno™**, **Hexagon™** und **FastConnect™** sind Marken oder eingetragene Marken von Qualcomm Incorporated bzw. Qualcomm Technologies, Inc.
+- **Qualcomm®**, **Snapdragon®**, **Oryon™**, **Adreno™**, **Hexagon™**, **AudioReach™** und **FastConnect™** sind Marken oder eingetragene Marken von Qualcomm Incorporated bzw. Qualcomm Technologies, Inc.
+- **MIPI®** und **SoundWire®** sind eingetragene Marken der MIPI Alliance, Inc.
 - **Linux®** ist die eingetragene Marke von Linus Torvalds in den USA und anderen Ländern.
 - **Fedora®** und **Red Hat®** sind eingetragene Marken von Red Hat, Inc. in den USA und anderen Ländern.
 - **Microsoft®**, **Windows®** und **BitLocker®** sind eingetragene Marken der Microsoft Corporation.
@@ -42,7 +43,8 @@ All product names, logos, brands, trademarks™, and registered® trademarks men
 
 - **MEDION®** is a registered trademark of MEDION AG (a Lenovo® company).
 - **Lenovo®** is a registered trademark of Lenovo.
-- **Qualcomm®**, **Snapdragon®**, **Oryon™**, **Adreno™**, **Hexagon™**, and **FastConnect™** are trademarks or registered trademarks of Qualcomm Incorporated and/or Qualcomm Technologies, Inc.
+- **Qualcomm®**, **Snapdragon®**, **Oryon™**, **Adreno™**, **Hexagon™**, **AudioReach™**, and **FastConnect™** are trademarks or registered trademarks of Qualcomm Incorporated and/or Qualcomm Technologies, Inc.
+- **MIPI®** and **SoundWire®** are registered trademarks of MIPI Alliance, Inc.
 - **Linux®** is the registered trademark of Linus Torvalds in the U.S. and other countries.
 - **Fedora®** and **Red Hat®** are registered trademarks of Red Hat, Inc. in the U.S. and other countries.
 - **Microsoft®**, **Windows®**, and **BitLocker®** are registered trademarks of Microsoft Corporation.

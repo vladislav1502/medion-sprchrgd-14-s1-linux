@@ -67,3 +67,22 @@ wiphy_resume [cfg80211] returns -108
 - **Mitigation & Upstream RFC:**
   1. **Hardware-verified userspace mitigation (`system-configs/`):** `90-ath12k-zone-dma-reserve.conf` (`vm.min_free_kbytes = 131072`, `vm.compaction_proactiveness = 50`) + `ath12k-dma-resume-guard` (`92-ath12k-dma-resume-guard.conf`, non-blocking `-` prefix) compacts `Zone DMA` *before* `PF_MEMALLOC_NOIO` enters `s2idle` and self-heals via module reload / PCI rebind if `-12`/`-108` ever occurs.
   2. **Companion Kernel RFC (`patches/rfc-ath12k-retain-high-order-srng-dma-across-resume.patch`):** Retains `>= 512 KiB` coherent SRNG DMA allocations across device stop/reinit while `dp->ag` remains assigned (`memset(..., 0)` on reuse, freed in `ath12k_dp_cmn_hw_group_unassign()` on driver unload); verified with `patch -F 0 -p1` against mainline Linux® `7.4`.
+
+---
+
+## 5. Qualcomm® AudioReach™ & MIPI® SoundWire® (`snd-x1e80100`, `q6apm-dai`, `qcom-soundwire`, `wsa884x`) `~5.26 W` `s2idle` Drain
+
+Closing the lid while an ALSA/PipeWire stream is active or still inside its ~8 s post-event hold window (for example, unplugging an external HDMI®/DisplayPort™ monitor `2–5 s` after closing the lid so WirePlumber reroutes audio to the internal 4× `WSA884x` speakers and holds the PCM `RUNNING` for `5.0 s`, followed by `3.0 s` `qcom-soundwire` `autosuspend_delay_ms`) leaves the entire ADSP AudioReach™ graph and SoundWire® speaker buses powered for the full duration of `s2idle`:
+
+- **Measured hardware impact (`20,089.6 s` = `5 h 34 min 50 s` lid-closed battery run inside a backpack):**
+  - Battery delta: **`-29,338 mWh` (`5,257.3 mW` / `5.26 W`, `8.60%/h`)** vs. **`817.1 mW` (`0.82 W`, `1.38%/h`)** over a `20,919.9 s` (`5 h 48 min 40 s`) healthy USB4®-loaded run and **`440.8 mW` (`0.44 W`)** without USB4®.
+  - `qcom_stats` residencies: `ADSP = 0.0 s (0.0%)`, `APSS = 0.0 s (0.0%)`, `DDR = 0.0 s (0.0%)`, `CXSD = 0.0 s (0.0%)`, `AOSD = 0.0 s (0.0%)`, while `CDSP = 20,092.8 s (100%)`.
+  - Reproduced deterministically on live hardware using a silent zero-amplitude PCM stream: `qcom_stats/adsp` sleep drops from `1.676 s / 2.0 s` (`83.8%`) to `0.000 s / 2.0 s` (`0.0%`) both while streaming and `1–3 s` after playback ends, recovering to `1.664 s / 2.0 s` (`83.2%`) only after the `5 s + 3 s` window elapses.
+- **Four mainline Linux® 7.4 kernel omissions:**
+  1. `sound/soc/qcom/x1e80100.c`: `snd_x1e80100_driver` omits `.pm = &snd_soc_pm_ops` (unlike `sc7180.c` / `sc7280.c`), and `qcom_snd_parse_of()` (`sound/soc/qcom/common.c`) sets `link->ignore_suspend = 1` on every DPCM FE/BE link (legacy cellular voice-call default), causing `snd_soc_suspend()` to skip all PCMs and DAPM widgets.
+  2. `sound/soc/qcom/qdsp6/q6apm-dai.c`: `q6apm_dai_trigger()` treats `SNDRV_PCM_TRIGGER_SUSPEND` as a `break;` no-op, leaving the ADSP AudioReach™ graph in `Q6APM_STREAM_RUNNING` across system sleep.
+  3. `sound/soc/qcom/x1e80100.c`: `x1e80100_be_ops` lacks a `.trigger` callback to disable/deprepare active SoundWire® streams on `SNDRV_PCM_TRIGGER_SUSPEND` (safe because Qualcomm DPCM links set `nonatomic = 1`, and `dpcm_be_dai_prepare()` re-prepares `SND_SOC_DPCM_STATE_SUSPEND` backends on resume).
+  4. `drivers/soundwire/qcom.c`, `sound/soc/codecs/wsa884x.c`, `sound/soc/codecs/wcd938x-sdw.c`, and `sound/soc/codecs/lpass-{wsa,rx,tx,va}-macro.c`: all seven drivers only register `RUNTIME_PM_OPS` without `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)` (unlike `drivers/soundwire/amd_manager.c` and `intel_auxdevice.c`), cancelling pending runtime-suspend timers when `dpm_prepare()` disables runtime PM.
+- **Mitigation & Upstream RFC:**
+  1. **Hardware-verified pre-freeze userspace guard (`system-configs/`):** `x1e80100-audioreach-standby-guard` (`88-x1e80100-audioreach-standby-guard.conf`, non-blocking `-` prefix) runs *before* `systemd-sleep` freezes `user.slice`, waits up to `3 s` for freshly unplugged external DRM connectors to disable when the lid is closed, lowers SoundWire® `autosuspend_delay_ms` to `50 ms`, switches active `alsa_card.*` profiles to `off` until `open_pcms == 0` and `ADSP` enters sleep (`~92 ms` idle / `~649 ms` under active playback), and restores `HiFi` + `3000 ms` on resume.
+  2. **Companion Kernel RFC (`patches/rfc-asoc-qcom-x1e80100-audioreach-soundwire-s2idle-suspend.patch`):** Fixes all four kernel omissions across the 9 files above; verified with `patch -F 0 -p1` and `make ARCH=arm64` (`0` warnings) against mainline Linux® `7.4`.

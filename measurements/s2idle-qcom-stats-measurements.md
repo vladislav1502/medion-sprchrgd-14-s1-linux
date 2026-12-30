@@ -9,7 +9,7 @@ All figures below were captured on battery (`Discharging`) on a **MEDION® SPRCH
 
 ---
 
-## 1. Multi-Hour Battery Standby Runs: `440.8 mW` (`~0.44 W`, `~0.75% / hour`) vs. `~1.26–1.28 W`
+## 1. Multi-Hour Battery Standby Runs: `440.8 mW` (`~0.44 W`) & `817.1 mW` (USB4® Active) vs. `~1.26–1.28 W` & `5.26 W` (AudioReach™ Hold)
 
 | Test Configuration | Suspend Duration | Battery Energy Delta | Average Standby Power | `APSS` Sleep | `DDR` Sleep | `CXSD` / `AOSD` Sleep | `CDSP` (Hexagon™ NPU) Sleep |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -17,8 +17,8 @@ All figures below were captured on battery (`Discharging`) on a **MEDION® SPRCH
 | **Base sleep active, but open Hexagon™ NPU session (no NPU sleep hook)** | `3,457.2 s` (`57 min 37 s`) | `-1,225 mWh` | **`1,275.6 mW` (`1.28 W`)** | `3,457.2 s` (`100%`) | `0.0 s` (`0%`) | `0.0 s` / `0.0 s` (`0%`) | **`0.0 s` (`0.0%`)** |
 | **Base deep-sleep stack + EC standby (`3 h 13 min` battery run, pre-USB4 module)** | `11,612.6 s` (`3 h 13 min 33 s`) | `-1,422 mWh` | **`440.8 mW` (`0.44 W`, `0.75%/h`)** | **`11,605.2 s` (`99.9%`)** | **`11,076.9 s` (`95.4%`)** | *(confirmed in `7 min 50 s` run below)* | **`11,615.7 s` (`100%`)** |
 | **Same base deep-sleep stack (`7 min 50 s` `qcom_stats` counter check)** | `469.8 s` (`7 min 50 s`) | `0 mWh` *(below ~580 mWh BMS step)* | — | **`469.8 s` (`100.0%`)** | **`443.6 s` (`94.4%`)** | **`438.7 s` (`93.4%`) / `431.5 s` (`91.9%`)** | **`472.9 s` (`100%`)** |
-
-*(A separate multi-hour overnight battery run with the USB4® host-router module loaded on top of `upstream-01` + `upstream-03` has not yet been logged; short-cycle `qcom_stats` collapse with USB4® loaded is shown in Section 2 below.)*
+| **Full stack + EC + USB4® host-router module loaded (`upstream-01` + `upstream-03`, `5 h 49 min` battery run)** | `20,919.9 s` (`5 h 48 min 40 s`) | `-4,745 mWh` | **`817.1 mW` (`0.82 W`, `1.38%/h`)** | **`20,916.2 s` (`100.0%`)** | **`19,759.3 s` (`94.5%`)** | **`19,541.5 s` (`93.4%`) / `19,222.6 s` (`91.9%`)** *(ADSP: `19,973.3 s` / `95.5%`)* | **`20,924.2 s` (`100%`)** |
+| **Same stack, lid closed `< 5 s` after HDMI® unplug while AudioReach™/SoundWire® PCM remained `RUNNING` (before `x1e80100-audioreach-standby-guard`)** | `20,089.6 s` (`5 h 34 min 50 s`) | `-29,338 mWh` | **`5,257.3 mW` (`5.26 W`, `8.60%/h`)** | **`0.0 s` (`0.0%`)** | **`0.0 s` (`0.0%`)** | **`0.0 s` / `0.0 s` (`0.0%`)** *(ADSP: **`0.0 s` / `0.0%`**)* | **`20,092.8 s` (`100%`)** |
 
 ---
 
@@ -64,3 +64,20 @@ All three cycles below were recorded on the **same hardware with the EL1 Gunyah 
   - `CDSP` sleep: **`+0.000 s` out of `3,457.19 s` (`0.00%`)**, average draw **`1,275.6 mW` (`1.28 W`)**.
 - **With `hexagon_standby_hook.py` (`Inhibit("sleep", ..., "delay")` + `PrepareForSleep` unload + `0.85 s` post-close CDSP DCVS cooldown):**
   - Closing the lid while an NPU chat daemon had an active HTP0 session loaded unloaded the FastRPC domain before userspace freeze and achieved **`+48.114 s` `CDSP` deep sleep across a `48.115 s` total cycle (`100.00%` CDSP sleep)**.
+
+---
+
+## 4. Controlled Reproduction & Pre-Suspend Quiesce Verification for AudioReach™ / SoundWire® (`5.26 W` Hold)
+
+To isolate why closing the lid `2 s` before unplugging an external HDMI® monitor (`s2idle` entering `4.3 s` later as WirePlumber rerouted audio from `DP2 Jack` to the internal 4× `WSA884x` speakers) held `ADSP` and SoC sleep at `0.0 s` across the `5 h 34 min 50 s` (`5,257.3 mW`) run above, `/sys/kernel/debug/qcom_stats/adsp` and SoundWire® runtime-PM states were sampled over `2.00 s` windows around a zero-amplitude PCM stream:
+
+| Phase | ALSA PCM State (`/proc/asound/card0/pcm0p/sub0/status`) | `qcom-soundwire` (`6ad0000.soundwire`) Runtime PM | `qcom_stats/adsp` Sleep Delta (per `2.00 s` window) |
+|---|---|---|---:|
+| **1. Desktop idle before stream** | `closed` | `suspended` (`autosuspend_delay_ms = 3000`) | **`+1.676 s` (`83.8%`)** |
+| **2. Silent zero-amplitude PCM stream open** | `RUNNING` | `active` | **`+0.000 s` (`0.0%`)** |
+| **3. `1.0–3.0 s` *after* stream closed (WirePlumber `5 s` hold active)** | `RUNNING` | `active` | **`+0.000 s` (`0.0%`)** |
+| **4. `9.0–11.0 s` after stream closed (`5 s` hold + `3 s` SoundWire® autosuspend elapsed)** | `closed` | `suspended` | **`+1.664 s` (`83.2%`)** |
+
+- **With `x1e80100-audioreach-standby-guard pre` (`88-x1e80100-audioreach-standby-guard.conf`):**
+  - From idle (`HiFi` profile active): **`92–96 ms`** to reach `open_pcms = 0`, `active_soundwire = 0`, and verified advancing `qcom_stats/adsp` sleep ticks before `systemd-sleep` freezes `user.slice`.
+  - Interrupting an active PCM stream (`RUNNING` + active SoundWire® amplifiers): **`649 ms`** to reach `open_pcms = 0`, `active_soundwire = 0`, and verified `qcom_stats/adsp` sleep entry, followed by automatic `HiFi` profile restoration on `post`.

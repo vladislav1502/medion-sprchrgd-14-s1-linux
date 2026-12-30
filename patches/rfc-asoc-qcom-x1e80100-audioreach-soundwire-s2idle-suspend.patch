@@ -1,0 +1,188 @@
+From: Open-Source Community Contributors <vladislav1502@users.noreply.github.com>
+Subject: [RFC PATCH] ASoC: qcom: x1e80100 / q6apm-dai / soundwire: suspend AudioReach & SoundWire across s2idle
+
+On Qualcomm Snapdragon X Elite (X1E80100) laptops running mainline Linux 7.4,
+entering s2idle while an ALSA/PipeWire stream is active or still within its
+post-event hold window (for example, within ~5 s of unplugging an external
+HDMI/DisplayPort monitor as WirePlumber reroutes audio to the internal speakers,
+after a notification chime, or within the 3 s qcom-soundwire runtime-PM
+autosuspend window) leaves the entire ADSP AudioReach pipeline, SoundWire bus
+clocks, and four WSA884x Class-D speaker amplifiers active for the full duration
+of s2idle.
+
+Measured on a MEDION SPRCHRGD 14 S1 Elite (NM14QX4, X1E80100) over a 5 h 35 min
+(20,089.6 s) lid-closed battery run inside a backpack, this condition held
+qcom_stats/adsp at 0.0 s (0.0% sleep) and blocked SoC deep-sleep collapse
+(APSS, DDR, CXSD, AOSD all at 0.0 s), drawing 5,257 mW (5.26 W, -29.34 Wh)
+instead of ~441-817 mW (~0.44-0.82 W) and heating the chassis inside an
+enclosed bag.
+
+Four independent omissions in mainline Linux 7.4 cause this behavior:
+1. `snd_x1e80100_driver` (`sound/soc/qcom/x1e80100.c`) omits
+   `.pm = &snd_soc_pm_ops` (unlike `sc7180.c` / `sc7280.c`), and inherits
+   `link->ignore_suspend = 1` on all DPCM FE/BE links from
+   `qcom_snd_parse_of()` (originally intended for smartphone cellular voice
+   calls), causing `snd_soc_suspend()` to skip every PCM and DAPM widget.
+2. `q6apm_dai_trigger()` (`sound/soc/qcom/qdsp6/q6apm-dai.c`) treats
+   `SNDRV_PCM_TRIGGER_SUSPEND` as a no-op (`break;`), leaving the ADSP
+   AudioReach graph in `Q6APM_STREAM_RUNNING` across system suspend.
+3. `x1e80100_be_ops` lacks a `.trigger` handler to disable/deprepare active
+   SoundWire streams on `SNDRV_PCM_TRIGGER_SUSPEND` (safe to call because all
+   Qualcomm DPCM FE/BE links set `nonatomic = 1`, and `dpcm_be_dai_prepare()`
+   re-prepares `SND_SOC_DPCM_STATE_SUSPEND` backends on ALSA resume).
+4. `qcom-soundwire` (`drivers/soundwire/qcom.c`), `wsa884x-codec`,
+   `wcd938x-sdw`, and `lpass-{wsa,rx,tx,va}-macro` only define
+   `RUNTIME_PM_OPS` (unlike `soundwire/amd_manager.c` and
+   `soundwire/intel_auxdevice.c`). When `dpm_prepare()` disables runtime PM
+   during their 2-3 s autosuspend tail, pending runtime-suspend timers are
+   cancelled and SoundWire/LPASS clocks remain ungated across `s2idle`.
+
+Wire up `snd_soc_pm_ops` and clear `ignore_suspend` on `snd-x1e80100`, stop the
+AudioReach graph and deprepare SoundWire backends on `SNDRV_PCM_TRIGGER_SUSPEND`,
+and add `pm_runtime_force_suspend` / `pm_runtime_force_resume` system-sleep ops
+to `qcom-soundwire`, `wsa884x`, `wcd938x-sdw`, and the LPASS macro codecs.
+
+Status note: Companion kernel RFC patch compile-verified and `patch -F 0 -p1`
+verified against mainline Linux 7.4; paired in this repository with the
+hardware-deployed non-blocking `systemd-suspend` pre-quiesce hook
+(`system-configs/usr/local/libexec/x1e80100-audioreach-standby-guard`).
+
+Signed-off-by: Open-Source Community Contributors <vladislav1502@users.noreply.github.com>
+---
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1902,6 +1902,7 @@
+ }
+ 
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3999,6 +3999,7 @@
+ }
+ 
+ static const struct dev_pm_ops rx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(rx_macro_runtime_suspend, rx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2435,6 +2435,7 @@
+ }
+ 
+ static const struct dev_pm_ops tx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1765,6 +1765,7 @@
+ 
+ 
+ static const struct dev_pm_ops va_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-wsa-macro.c b/sound/soc/codecs/lpass-wsa-macro.c
+--- a/sound/soc/codecs/lpass-wsa-macro.c
++++ b/sound/soc/codecs/lpass-wsa-macro.c
+@@ -2891,6 +2891,7 @@
+ }
+ 
+ static const struct dev_pm_ops wsa_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(wsa_macro_runtime_suspend, wsa_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/wcd938x-sdw.c b/sound/soc/codecs/wcd938x-sdw.c
+--- a/sound/soc/codecs/wcd938x-sdw.c
++++ b/sound/soc/codecs/wcd938x-sdw.c
+@@ -1263,6 +1263,7 @@
+ }
+ 
+ static const struct dev_pm_ops wcd938x_sdw_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(wcd938x_sdw_runtime_suspend, wcd938x_sdw_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -2162,6 +2162,7 @@
+ }
+ 
+ static const struct dev_pm_ops wsa884x_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(wsa884x_runtime_suspend, wsa884x_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -463,6 +463,14 @@
+ 		prtd->last_pos_index = 0;
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
++		if (prtd->state) {
++			q6apm_graph_stop(prtd->graph);
++			q6apm_free_fragments(prtd->graph, substream->stream);
++			prtd->state = Q6APM_STREAM_IDLE;
++		}
++		prtd->queue_ptr = 0;
++		prtd->last_pos_index = 0;
++		break;
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+ 		break;
+ 	default:
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -174,11 +174,22 @@
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static int x1e80100_snd_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		return x1e80100_snd_hw_free(substream);
++	default:
++		return 0;
++	}
++}
++
+ static const struct snd_soc_ops x1e80100_be_ops = {
+ 	.startup = qcom_snd_sdw_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,
++	.trigger = x1e80100_snd_trigger,
+ };
+ 
+ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+@@ -187,6 +198,7 @@
+ 	int i;
+ 
+ 	for_each_card_prelinks(card, i, link) {
++		link->ignore_suspend = 0;
+ 		if (link->no_pcm == 1) {
+ 			link->init = x1e80100_snd_init;
+ 			link->exit = x1e80100_snd_exit;
+@@ -238,6 +250,7 @@
+ 	.driver = {
+ 		.name = "snd-x1e80100",
+ 		.of_match_table = snd_x1e80100_dt_match,
++		.pm = &snd_soc_pm_ops,
+ 	},
+ };
+ module_platform_driver(snd_x1e80100_driver);
